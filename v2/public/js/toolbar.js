@@ -135,7 +135,7 @@ function _initMenuBar() {
 function _handleMenuAction(action) {
   switch (action) {
     case 'new-board':      openModal('modal-new-board'); break;
-    case 'open-project':   _triggerFileOpen('.pcbmap,.json'); break;
+    case 'open-project':   _triggerFileOpen('.json,.zip,.pcbm,image/*'); break;
     case 'save':           emit('save', {}); showToast('Project saved', 'success'); break;
     case 'save-as':        emit('saveAs', {}); break;
     case 'import-top':     _triggerFileOpen('image/*', 'top'); break;
@@ -478,13 +478,6 @@ function _initModals() {
     closeAllModals();
     emit('createPour', data);
   });
-
-  // Landing page buttons
-  document.getElementById('btn-new-board')?.addEventListener('click', () => openModal('modal-new-board'));
-  document.getElementById('btn-open-file')?.addEventListener('click', () => _triggerFileOpen('.pcbmap,.json'));
-  document.getElementById('btn-import-image')?.addEventListener('click', () => _triggerFileOpen('image/*', 'top'));
-  document.getElementById('btn-shortcuts-landing')?.addEventListener('click', () => openModal('modal-shortcuts'));
-  document.getElementById('btn-about-landing')?.addEventListener('click', () => openModal('modal-about'));
 
   // DRC run button
   document.getElementById('btn-run-drc')?.addEventListener('click', () => {
@@ -986,7 +979,7 @@ function _initKeyboardShortcuts() {
     if (ctrl) {
       switch (key) {
         case 'n': e.preventDefault(); openModal('modal-new-board'); break;
-        case 'o': e.preventDefault(); _triggerFileOpen('.pcbmap,.json'); break;
+        case 'o': e.preventDefault(); _triggerFileOpen('.json,.zip,.pcbm,image/*'); break;
         case 's': e.preventDefault(); emit(shift ? 'saveAs' : 'save', {}); break;
         case 'z': e.preventDefault(); emit(shift ? 'redo' : 'undo', {}); break;
         case 'y': e.preventDefault(); emit('redo', {}); break;

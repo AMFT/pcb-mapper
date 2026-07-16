@@ -13,7 +13,7 @@ import {
 } from './canvas.js';
 
 import {
-  createBoard, serialize, deserialize,
+  createBoard, serialize, deserialize, addMarker, addSMDPad, addTrace,
 } from './data.js';
 
 import {
@@ -33,6 +33,7 @@ let board = null;
 let projectName = null;
 let autoSaveTimer = null;
 let canvasReady = false;
+let aiValidation = null;
 const API = '/api/projects';
 
 // ─── Bootstrap ────────────────────────────────────────────────────────────────
@@ -89,6 +90,8 @@ async function _loadRecentBoards() {
       components: p.components || 0,
       markers: p.markers || 0,
       dims: p.boardWidth && p.boardHeight ? `${p.boardWidth}×${p.boardHeight}mm` : '',
+      hasTopImage: !!p.hasTopImage,
+      hasBottomImage: !!p.hasBottomImage,
     }));
   } catch {
     // Server not available — try localStorage
@@ -124,6 +127,9 @@ async function _loadRecentBoards() {
         projectName = path;
         _hideElement('landing');
         _initCanvasForBoard(board);
+        const meta = boards.find(b => b.path === path);
+        if (meta?.hasTopImage) await loadBoardImage('top', `${API}/${path}/images/top?t=${Date.now()}`);
+        if (meta?.hasBottomImage) await loadBoardImage('bottom', `${API}/${path}/images/bottom?t=${Date.now()}`);
         showToast(`Opened "${board.boardName}"`, 'success');
       } catch (e) {
         showToast('Failed to open: ' + e.message, 'error');
@@ -245,25 +251,7 @@ function _wireEvents() {
 
   // ── File open (drag/drop or picker) ───────────────────────────────────────
   on('fileOpen', async ({ file }) => {
-    if (!file) return;
-    _hideElement('landing');
-    try {
-      if (file.name.match(/\.(json|pcbm|zip)$/i)) {
-        await _loadFromFile(file);
-      } else if (file.type.startsWith('image/')) {
-        // Image drop — start new board and load as top image
-        board = createBoard('New Board');
-        projectName = 'board_' + Date.now();
-        _initCanvasForBoard(board);
-        const reader = new FileReader();
-        reader.onload = async ev => { await loadBoardImage('top', ev.target.result); };
-        reader.readAsDataURL(file);
-      } else {
-        showToast('Unsupported file type', 'error');
-      }
-    } catch (err) {
-      showToast('Error opening file: ' + err.message, 'error');
-    }
+    await _openSelectedFile(file);
   });
 
   // ── Tool change ────────────────────────────────────────────────────────────
@@ -328,8 +316,8 @@ function _wireEvents() {
   });
 
   // ── Flip / Align ──────────────────────────────────────────────────────────
-  on('flipBoard', () => { if (canvasReady) flipBottom(); });
-  on('alignSelected', () => { if (canvasReady) applyAlignment(); });
+  on('flipBoard', () => { if (canvasReady) { flipBottom(); _scheduleAutoSave(); } });
+  on('alignSelected', () => { if (canvasReady) { applyAlignment(); _scheduleAutoSave(); } });
 
   // ── 3D View ────────────────────────────────────────────────────────────────
   on('view3d', () => {
@@ -417,12 +405,14 @@ function _wireEvents() {
     const f = e.target.files[0]; if (!f) return;
     if (!canvasReady) { board = createBoard('New Board'); projectName = 'board_' + Date.now(); _initCanvasForBoard(board); }
     await _uploadOrReadImage(f, 'top');
+    await _saveToServer();
     e.target.value = '';
   });
   document.getElementById('img-bot')?.addEventListener('change', async e => {
     const f = e.target.files[0]; if (!f) return;
     if (!canvasReady) { board = createBoard('New Board'); projectName = 'board_' + Date.now(); _initCanvasForBoard(board); }
     await _uploadOrReadImage(f, 'bottom');
+    await _saveToServer();
     e.target.value = '';
   });
 
@@ -461,8 +451,8 @@ function _wireEvents() {
     _showLanding();
     _loadRecentBoards();
   };
-  window.doFlipBottom = () => { if (canvasReady) flipBottom(); };
-  window.doApplyAlign = () => { if (canvasReady) applyAlignment(); };
+  window.doFlipBottom = () => { if (canvasReady) { flipBottom(); _scheduleAutoSave(); } };
+  window.doApplyAlign = () => { if (canvasReady) { applyAlignment(); _scheduleAutoSave(); } };
   window.doToggleGrid = () => {
     const btn = document.getElementById('btn-grid');
     const on = btn?.classList.toggle('active');
@@ -502,10 +492,14 @@ function _wireEvents() {
   };
   // ── Trace Detection / AI Suggestions ────────────────────────────────────────
   let suggestionOverlays = [];
+  let lastAnalysisImageObj = null;
+  let aiChatMessages = [];
+  let aiRecommendations = null;
+  let aiRecommendationOverlays = [];
 
   window.doDetectTraces = () => {
     if (!board || !canvasReady) { showToast('Load a board first', 'warning'); return; }
-    _runTraceDetection();
+    _runModelBoardAnalysis();
     // Switch to AI tab
     document.querySelectorAll('.ptab').forEach(x => x.classList.remove('active'));
     document.querySelectorAll('.pcontent').forEach(x => x.classList.remove('active'));
@@ -513,7 +507,15 @@ function _wireEvents() {
     document.getElementById('tab-suggest')?.classList.add('active');
   };
 
-  document.getElementById('btn-analyze')?.addEventListener('click', () => _runTraceDetection());
+  document.getElementById('btn-analyze')?.addEventListener('click', () => _runModelBoardAnalysis());
+
+  _loadAiSettings();
+  _setAiValidated(false, 'Validate the endpoint before sending an image.', 'warn');
+  document.getElementById('btn-ai-validate')?.addEventListener('click', () => _validateAiConnection());
+  document.getElementById('btn-ai-send')?.addEventListener('click', () => _sendAiChat());
+  ['ai-base-url', 'ai-model', 'ai-chat-model', 'ai-key'].forEach(id => {
+    document.getElementById(id)?.addEventListener('input', () => _setAiValidated(false, 'Connection settings changed. Validate again.', 'warn'));
+  });
 
   document.getElementById('detect-threshold')?.addEventListener('input', (e) => {
     const val = (parseInt(e.target.value) / 100).toFixed(2);
@@ -525,17 +527,112 @@ function _wireEvents() {
   });
 
   document.getElementById('btn-accept-all')?.addEventListener('click', () => {
+    if (aiRecommendations) {
+      _acceptAiRecommendations();
+      return;
+    }
     getSuggestions().filter(s => !s.rejected).forEach(s => _acceptSuggestion(s.id));
     _renderSuggestionList();
     showToast('All suggestions accepted as traces', 'success');
   });
 
   document.getElementById('btn-reject-all')?.addEventListener('click', () => {
+    if (aiRecommendations) {
+      aiRecommendations = null;
+      _clearAiRecommendationOverlays();
+      _renderSuggestionList();
+      showToast('Recommendations cleared', 'info');
+      return;
+    }
     clearSuggestions();
     _clearSuggestionOverlays();
     _renderSuggestionList();
     showToast('Suggestions cleared', 'info');
   });
+
+  async function _runModelBoardAnalysis() {
+    if (!board) return;
+    if (!aiValidation?.ok) {
+      showToast('Validate analysis settings first', 'warning');
+      _setAiValidated(false, 'Validate analysis settings before running Analyze Board Image.', 'warn');
+      return;
+    }
+
+    syncPositions();
+    const imgObj = _getBoardImageObject();
+    if (!imgObj) {
+      showToast(`No ${_getSelectedImageSide()} image loaded — load a photo first`, 'warning');
+      return;
+    }
+
+    const analyzeBtn = document.getElementById('btn-analyze');
+    if (analyzeBtn) { analyzeBtn.disabled = true; analyzeBtn.textContent = 'Analyzing...'; }
+    _clearSuggestionOverlays();
+    _clearAiRecommendationOverlays();
+    aiRecommendations = null;
+    lastAnalysisImageObj = imgObj;
+    showToast(`Analyzing ${imgObj.pcb?.side || 'board'} image...`, 'info', 3000);
+
+    try {
+      const imgEl = imgObj.getElement();
+      const imgW = imgEl.naturalWidth || imgEl.width;
+      const imgH = imgEl.naturalHeight || imgEl.height;
+      const dataUrl = await _imageObjectToDataURL(imgObj);
+      const side = imgObj.pcb?.side || _getSelectedImageSide();
+      const prompt = `/no_think
+Analyze this PCB image and return ONLY valid JSON. No markdown, no prose outside JSON.
+Use pixel coordinates relative to the provided image, width ${imgW}, height ${imgH}.
+Schema:
+{
+  "image_visible": boolean,
+  "reason": string,
+  "holes": [{"x": number, "y": number, "type": "via|through-hole|testpoint", "label": string, "confidence": 0-1}],
+  "pads": [{"x": number, "y": number, "w": number, "h": number, "label": string, "confidence": 0-1}],
+  "traces": [{"points": [{"x": number, "y": number}], "width": number, "label": string, "confidence": 0-1}],
+  "silkscreen": [{"text": string, "x": number, "y": number, "angle": number, "confidence": 0-1}],
+  "outline": [{"x": number, "y": number}],
+  "notes": [string]
+}
+If a PCB is visible, return approximate recommendations even if confidence is low. Do not return empty geometry just because exact placement is hard. Use confidence to express uncertainty. Only return empty arrays if the image is not visible or not a PCB. Selected side: ${side}.`;
+      const emptySchema = '{"image_visible":false,"reason":"image was not visible to the model","holes":[],"pads":[],"traces":[],"silkscreen":[],"outline":[],"notes":["explain why no geometry was returned"]}';
+
+      const raw = await _callAiChat({
+        model: document.getElementById('ai-model')?.value,
+        stage: 'analysis',
+        jsonMode: true,
+        messages: [
+          { role: 'system', content: 'You are a PCB image-to-geometry analyzer. Return only a JSON object. Do not include markdown, commentary, or code fences.' },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: `${prompt}\nIf there are no confident recommendations, return exactly this shape with notes as needed: ${emptySchema}` },
+              { type: 'image_url', image_url: { url: dataUrl } },
+            ],
+          },
+        ],
+      });
+
+      const parsed = await _parseOrRepairAiJson(raw, prompt);
+      aiRecommendations = _normalizeAiRecommendations(parsed, imgObj);
+      _drawAiRecommendationOverlays(aiRecommendations);
+      _renderSuggestionList();
+      const total = _countAiRecommendations(aiRecommendations);
+      if (!total) {
+        showToast('Model returned no geometry; trying pixel detector fallback...', 'warning');
+        aiRecommendations = null;
+        _clearAiRecommendationOverlays();
+        _runTraceDetection();
+        return;
+      }
+      showToast(`Found ${total} recommendation${total === 1 ? '' : 's'}`, total ? 'success' : 'info');
+    } catch (err) {
+      showToast('Analyze failed: ' + err.message, 'error');
+      const el = document.getElementById('suggest-results');
+      if (el) el.innerHTML = `<p style="color:#ff6666;font-size:11px">${_esc(err.message)}</p>`;
+    } finally {
+      if (analyzeBtn) { analyzeBtn.disabled = false; analyzeBtn.textContent = '🔍 Analyze Board Image'; }
+    }
+  }
 
   function _runTraceDetection() {
     if (!board) return;
@@ -545,13 +642,14 @@ function _wireEvents() {
     const canvasInst = getCanvasInstance();
     if (!canvasInst) return;
 
-    const imgObj = canvasInst.getObjects().find(o => o.type === 'image');
+    const imgObj = _getBoardImageObject();
     if (!imgObj) {
-      showToast('No board image loaded — load a photo first (📷 Top or 📷 Bottom)', 'warning');
+      showToast(`No ${_getSelectedImageSide()} image loaded — load a photo first`, 'warning');
       return;
     }
+    lastAnalysisImageObj = imgObj;
 
-    showToast('Analyzing board image for copper traces…', 'info', 3000);
+    showToast(`Analyzing ${imgObj.pcb?.side || 'board'} image for copper traces…`, 'info', 3000);
 
     // Get the image element
     const imgEl = imgObj.getElement();
@@ -582,13 +680,15 @@ function _wireEvents() {
     const imgTop = imgObj.top || 0;
     const imgScaleX = (imgObj.scaleX || 1);
     const imgScaleY = (imgObj.scaleY || 1);
+    const flipX = !!imgObj.flipX;
+    const flipY = !!imgObj.flipY;
     const imgW = imgEl.naturalWidth || imgEl.width;
     const imgH = imgEl.naturalHeight || imgEl.height;
 
     const imageMarkers = markers.map(m => ({
       ...m,
-      x: (m.x - imgLeft) / imgScaleX,
-      y: (m.y - imgTop) / imgScaleY,
+      x: flipX ? imgW - ((m.x - imgLeft) / imgScaleX) : (m.x - imgLeft) / imgScaleX,
+      y: flipY ? imgH - ((m.y - imgTop) / imgScaleY) : (m.y - imgTop) / imgScaleY,
     })).filter(m => m.x >= 0 && m.x < imgW && m.y >= 0 && m.y < imgH);
 
     if (imageMarkers.length < 2) {
@@ -602,8 +702,8 @@ function _wireEvents() {
     // Convert suggestion paths back to canvas coordinates
     results.forEach(sug => {
       sug.canvasPath = sug.path.map(p => ({
-        x: p.x * imgScaleX + imgLeft,
-        y: p.y * imgScaleY + imgTop,
+        x: (flipX ? imgW - p.x : p.x) * imgScaleX + imgLeft,
+        y: (flipY ? imgH - p.y : p.y) * imgScaleY + imgTop,
       }));
     });
 
@@ -682,6 +782,23 @@ function _wireEvents() {
   function _renderSuggestionList() {
     const el = document.getElementById('suggest-results');
     if (!el) return;
+    if (aiRecommendations) {
+      const count = _countAiRecommendations(aiRecommendations);
+      if (!count && !(aiRecommendations.notes || []).length) {
+        el.innerHTML = '<p style="color:#555;font-size:11px">No recommendations returned.</p>';
+      } else {
+        const rows = [];
+        const add = (kind, label, conf) => rows.push(`<div style="padding:4px 0;border-bottom:1px solid #0f3460;font-size:11px"><span style="color:#89b4fa">${kind}</span> ${_esc(label)} <span style="float:right;color:#888">${conf != null ? Math.round(conf * 100) + '%' : ''}</span></div>`);
+        (aiRecommendations.holes || []).forEach(h => add(h.type || 'hole', h.label || `${Math.round(h.x)}, ${Math.round(h.y)}`, h.confidence));
+        (aiRecommendations.pads || []).forEach(p => add('pad', p.label || `${Math.round(p.x)}, ${Math.round(p.y)}`, p.confidence));
+        (aiRecommendations.traces || []).forEach(t => add('trace', t.label || `${(t.points || []).length} points`, t.confidence));
+        (aiRecommendations.silkscreen || []).forEach(s => add('silk', s.text || `${Math.round(s.x)}, ${Math.round(s.y)}`, s.confidence));
+        (aiRecommendations.notes || []).forEach(n => rows.push(`<div style="padding:4px 0;color:#aaa;font-size:11px">Note: ${_esc(n)}</div>`));
+        el.innerHTML = rows.join('');
+      }
+      document.getElementById('suggest-actions').style.display = count ? 'flex' : 'none';
+      return;
+    }
     const sugs = getSuggestions();
 
     if (!sugs.length) {
@@ -714,6 +831,160 @@ function _wireEvents() {
     _renderSuggestionList();
   };
 
+  function _parseAiJson(text) {
+    const raw = String(text || '').trim();
+    const candidates = [raw];
+    for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) candidates.push(match[1].trim());
+    candidates.push(..._findJsonObjects(raw));
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(candidates[i]);
+      } catch { /* try the next candidate */ }
+    }
+    const preview = raw.replace(/\s+/g, ' ').slice(0, 220);
+    throw new Error(`Model did not return valid JSON. First text: ${preview || 'empty response'}`);
+  }
+
+  function _findJsonObjects(text) {
+    const objects = [];
+    for (let start = 0; start < text.length; start++) {
+      if (text[start] !== '{') continue;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let end = start; end < text.length; end++) {
+        const char = text[end];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === '"') inString = false;
+          continue;
+        }
+        if (char === '"') inString = true;
+        else if (char === '{') depth++;
+        else if (char === '}' && --depth === 0) {
+          objects.push(text.slice(start, end + 1));
+          break;
+        }
+      }
+    }
+    return objects;
+  }
+
+  async function _parseOrRepairAiJson(raw, schemaPrompt) {
+    try {
+      return _parseAiJson(raw);
+    } catch (firstErr) {
+      const repairModel = document.getElementById('ai-chat-model')?.value?.trim() || document.getElementById('ai-model')?.value?.trim();
+      if (!repairModel) throw firstErr;
+      showToast('Model returned text; converting to JSON...', 'warning');
+      const repaired = await _callAiChat({
+        model: repairModel,
+        stage: 'json repair',
+        jsonMode: true,
+        messages: [
+          { role: 'system', content: 'Convert PCB analysis text into the requested JSON schema. Return only valid JSON. No markdown.' },
+          { role: 'user', content: `${schemaPrompt}\n\nSource model response:\n${String(raw || '').slice(0, 12000)}` },
+        ],
+      });
+      return _parseAiJson(repaired);
+    }
+  }
+
+  function _normalizeAiRecommendations(raw, imgObj) {
+    const imgEl = imgObj.getElement();
+    const imgW = imgEl.naturalWidth || imgEl.width;
+    const imgH = imgEl.naturalHeight || imgEl.height;
+    const toCanvas = p => _imagePointToCanvas(p, imgObj, imgW, imgH);
+    return {
+      holes: (raw.holes || []).map((h, i) => ({ ...h, ...toCanvas(h), id: `ai_h_${i}`, confidence: _num(h.confidence, 0.5) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      pads: (raw.pads || []).map((p, i) => ({ ...p, ...toCanvas(p), id: `ai_p_${i}`, confidence: _num(p.confidence, 0.5), w: _num(p.w, 14), h: _num(p.h, 8) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      traces: (raw.traces || []).map((t, i) => ({
+        ...t,
+        id: `ai_t_${i}`,
+        confidence: _num(t.confidence, 0.5),
+        width: _num(t.width, 3),
+        points: (t.points || []).map(p => toCanvas(p)).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      })).filter(t => t.points.length >= 2),
+      silkscreen: (raw.silkscreen || []).map((s, i) => ({ ...s, ...toCanvas(s), id: `ai_s_${i}`, confidence: _num(s.confidence, 0.5), angle: _num(s.angle, 0), text: String(s.text || '').slice(0, 32) })).filter(s => s.text && Number.isFinite(s.x) && Number.isFinite(s.y)),
+      outline: (raw.outline || []).map(p => toCanvas(p)).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      notes: [
+        raw.image_visible === false ? 'Model reported image_visible=false' : '',
+        raw.reason ? `Reason: ${raw.reason}` : '',
+        ...(raw.notes || []).map(String),
+      ].filter(Boolean).slice(0, 10),
+    };
+  }
+
+  function _imagePointToCanvas(p, imgObj, imgW, imgH) {
+    let x = _num(p.x, NaN);
+    let y = _num(p.y, NaN);
+    if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { x *= imgW; y *= imgH; }
+    if (imgObj.flipX) x = imgW - x;
+    if (imgObj.flipY) y = imgH - y;
+    return {
+      x: x * (imgObj.scaleX || 1) + (imgObj.left || 0),
+      y: y * (imgObj.scaleY || 1) + (imgObj.top || 0),
+    };
+  }
+
+  function _drawAiRecommendationOverlays(rec) {
+    const canvasInst = getCanvasInstance();
+    if (!canvasInst) return;
+    _clearAiRecommendationOverlays();
+    (rec.holes || []).forEach(h => {
+      const c = new fabric.Circle({ left: h.x, top: h.y, radius: h.type === 'via' ? 5 : 8, fill: 'rgba(255,170,0,0.3)', stroke: '#ffaa00', strokeWidth: 2, originX: 'center', originY: 'center', selectable: false, evented: false });
+      c._isAiRecommendation = true; aiRecommendationOverlays.push(c); canvasInst.add(c);
+    });
+    (rec.pads || []).forEach(p => {
+      const r = new fabric.Rect({ left: p.x, top: p.y, width: p.w, height: p.h, fill: 'rgba(0,204,170,0.25)', stroke: '#00ccaa', strokeWidth: 2, originX: 'center', originY: 'center', selectable: false, evented: false });
+      r._isAiRecommendation = true; aiRecommendationOverlays.push(r); canvasInst.add(r);
+    });
+    (rec.traces || []).forEach(t => {
+      const pl = new fabric.Polyline(t.points, { fill: null, stroke: '#cc44cc', strokeWidth: Math.max(2, t.width), strokeDashArray: [6, 4], selectable: false, evented: false, opacity: 0.8 });
+      pl._isAiRecommendation = true; aiRecommendationOverlays.push(pl); canvasInst.add(pl);
+    });
+    (rec.silkscreen || []).forEach(s => {
+      const txt = new fabric.Text(s.text, { left: s.x, top: s.y, angle: s.angle, fontSize: 14, fill: '#fff', backgroundColor: 'rgba(68,136,255,0.35)', originX: 'center', originY: 'center', selectable: false, evented: false });
+      txt._isAiRecommendation = true; aiRecommendationOverlays.push(txt); canvasInst.add(txt);
+    });
+    canvasInst.requestRenderAll();
+  }
+
+  function _clearAiRecommendationOverlays() {
+    const canvasInst = getCanvasInstance();
+    if (!canvasInst) return;
+    aiRecommendationOverlays.forEach(o => canvasInst.remove(o));
+    aiRecommendationOverlays = [];
+    canvasInst.getObjects().filter(o => o._isAiRecommendation).forEach(o => canvasInst.remove(o));
+    canvasInst.requestRenderAll();
+  }
+
+  function _acceptAiRecommendations() {
+    if (!aiRecommendations) return;
+    const layer = _getSelectedImageSide();
+    (aiRecommendations.holes || []).forEach(h => {
+      const markerType = h.type === 'through-hole' ? 'hole' : h.type === 'testpoint' ? 'testpoint' : 'via';
+      addMarker(board, { x: h.x, y: h.y, label: h.label || '', markerType, layer, holeSize: markerType === 'via' ? 6 : 11 });
+    });
+    (aiRecommendations.pads || []).forEach(p => addSMDPad(board, { x: p.x, y: p.y, label: p.label || '', layer, padWidth: p.w, padHeight: p.h }));
+    (aiRecommendations.traces || []).forEach(t => addTrace(board, { points: t.points, layer, width: Math.max(1, t.width || 3) }));
+    board.silkscreen = board.silkscreen || [];
+    (aiRecommendations.silkscreen || []).forEach(s => board.silkscreen.push({ id: 'o' + (board.idCounter++), t: 'silkscreen', text: s.text, x: s.x, y: s.y, angle: s.angle || 0, layer, size: 14 }));
+    if ((aiRecommendations.outline || []).length >= 3 && (!board.outline || board.outline.length < 3)) board.outline = aiRecommendations.outline;
+    aiRecommendations = null;
+    _clearAiRecommendationOverlays();
+    rebuildCanvas(board);
+    _afterMutation();
+    _renderSuggestionList();
+    showToast('Recommendations accepted', 'success');
+  }
+
+  function _countAiRecommendations(rec) {
+    if (!rec) return 0;
+    return (rec.holes || []).length + (rec.pads || []).length + (rec.traces || []).length + (rec.silkscreen || []).length + ((rec.outline || []).length >= 3 ? 1 : 0);
+  }
+
   function _toggleHeatmap(show) {
     const canvasInst = getCanvasInstance();
     if (!canvasInst) return;
@@ -722,20 +993,238 @@ function _wireEvents() {
     canvasInst.getObjects().filter(o => o._isHeatmap).forEach(o => canvasInst.remove(o));
 
     if (show) {
-      const heatmap = generateHeatmap(canvasInst.width, canvasInst.height);
+      const target = lastAnalysisImageObj || _getBoardImageObject();
+      const targetEl = target?.getElement?.();
+      const heatmap = targetEl
+        ? generateHeatmap(targetEl.naturalWidth || targetEl.width, targetEl.naturalHeight || targetEl.height)
+        : null;
       if (heatmap) {
         const imgObj = new fabric.Image(heatmap, {
-          left: 0, top: 0,
+          left: target?.left || 0,
+          top: target?.top || 0,
+          scaleX: target?.scaleX || 1,
+          scaleY: target?.scaleY || 1,
+          flipX: !!target?.flipX,
+          flipY: !!target?.flipY,
           selectable: false, evented: false,
           opacity: 0.5,
         });
         imgObj._isHeatmap = true;
         canvasInst.add(imgObj);
+        canvasInst.sendBackwards(imgObj);
         canvasInst.requestRenderAll();
       }
     } else {
       canvasInst.requestRenderAll();
     }
+  }
+
+  async function _sendAiChat() {
+    if (!board) { showToast('Load a board image first', 'warning'); return; }
+    const promptEl = document.getElementById('ai-prompt');
+    const sendBtn = document.getElementById('btn-ai-send');
+    const prompt = promptEl?.value?.trim();
+    if (!prompt) return;
+    if (!aiValidation?.ok) {
+      showToast('Validate the local model connection first', 'warning');
+      _appendAiMessage('system', 'Validate the endpoint/model before sending an image.');
+      return;
+    }
+
+    const imgObj = _getBoardImageObject();
+    if (!imgObj) {
+      showToast(`No ${_getSelectedImageSide()} image loaded for AI analysis`, 'warning');
+      return;
+    }
+
+    _saveAiSettings();
+    _appendAiMessage('user', prompt);
+    if (promptEl) promptEl.value = '';
+    if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = 'Analyzing...'; }
+    const visionModelName = document.getElementById('ai-model')?.value?.trim() || 'vision model';
+    _appendAiMessage('system', `Sending ${imgObj.pcb?.side || 'selected'} image to ${visionModelName}...`);
+
+    try {
+      const dataUrl = await _imageObjectToDataURL(imgObj);
+      const side = imgObj.pcb?.side || _getSelectedImageSide();
+      const transformNote = `Selected side: ${side}. Canvas transform: flipX=${!!imgObj.flipX}, flipY=${!!imgObj.flipY}, scaleX=${imgObj.scaleX || 1}, scaleY=${imgObj.scaleY || 1}.`;
+      const visionMessages = [
+        {
+          role: 'system',
+          content: 'You are a PCB vision analyzer. Inspect the image only. Return concise, factual observations about copper, silkscreen, vias, pads, orientation, and uncertainty. Do not invent circuit function.',
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: `${transformNote}\n\nAnalyze the PCB image for this user request:\n${prompt}` },
+            { type: 'image_url', image_url: { url: dataUrl } },
+          ],
+        },
+      ];
+
+      const visionReply = await _callAiChat({
+        model: visionModelName,
+        messages: visionMessages,
+        stage: 'vision',
+      });
+
+      const chatModel = document.getElementById('ai-chat-model')?.value?.trim();
+      const visionModel = visionModelName;
+      let reply = visionReply;
+      if (chatModel && chatModel !== visionModel) {
+        _appendAiMessage('system', `Vision analysis complete. Asking ${chatModel} to compose the response...`);
+        reply = await _callAiChat({
+          model: chatModel,
+          messages: [
+            {
+              role: 'system',
+              content: 'You are a PCB reverse-engineering assistant embedded in PCB Mapper. Use the vision model analysis as evidence. Be concise, practical, and honest about uncertainty.',
+            },
+            ...aiChatMessages.slice(-8),
+            {
+              role: 'user',
+              content: `User request:\n${prompt}\n\nVision model analysis:\n${visionReply}\n\nWrite the final answer for the user. Mention if the vision model was uncertain.`,
+            },
+          ],
+          stage: 'chat',
+        });
+      }
+
+      aiChatMessages.push({ role: 'user', content: prompt });
+      aiChatMessages.push({ role: 'assistant', content: reply });
+      _appendAiMessage('assistant', reply);
+    } catch (err) {
+      _appendAiMessage('assistant', `I could not reach the local model: ${err.message}`);
+      showToast('Local AI request failed', 'error');
+    } finally {
+      if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Ask Local Model'; }
+    }
+  }
+
+  async function _callAiChat({ model, messages, stage, jsonMode = false }) {
+    const controller = new AbortController();
+    const timeoutMs = stage === 'vision' || stage === 'analysis' ? 190000 : 120000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch('/api/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: document.getElementById('ai-base-url')?.value,
+        apiKey: document.getElementById('ai-key')?.value,
+        model,
+        messages,
+        temperature: jsonMode ? 0.1 : 0.2,
+        max_tokens: jsonMode ? 4096 : 1400,
+        response_format: jsonMode ? { type: 'json_object' } : null,
+      }),
+        signal: controller.signal,
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error?.message || json.error || `HTTP ${res.status}`);
+      return _extractAiResponseText(json);
+    } catch (err) {
+      if (err.name === 'AbortError') throw new Error(`${stage || 'model'} request timed out after ${Math.round(timeoutMs / 1000)} seconds`);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function _extractAiResponseText(response) {
+    const choice = response?.choices?.[0] || {};
+    const message = choice.message || {};
+    const candidates = [
+      message.content,
+      choice.text,
+      response?.output_text,
+      response?.response,
+      message.reasoning_content,
+      message.reasoning,
+      message.thinking,
+    ];
+
+    for (const candidate of candidates) {
+      const text = _aiTextValue(candidate);
+      if (text) return text;
+    }
+
+    const toolArgs = (message.tool_calls || [])
+      .map(call => call?.function?.arguments)
+      .filter(value => typeof value === 'string' && value.trim())
+      .join('\n');
+    if (toolArgs) return toolArgs;
+
+    const finishReason = choice.finish_reason || response?.finish_reason || 'unknown';
+    if (finishReason === 'length') {
+      throw new Error('The model used its full output budget before returning JSON. Re-run the analysis; thinking has now been disabled and the output budget increased.');
+    }
+    const messageFields = Object.keys(message).filter(key => key !== 'role').join(', ') || 'none';
+    throw new Error(`The model finished without response text (finish reason: ${finishReason}; message fields: ${messageFields}).`);
+  }
+
+  function _aiTextValue(value) {
+    if (typeof value === 'string') return value.trim();
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (typeof value.text === 'string') return value.text.trim();
+      if (typeof value.content === 'string') return value.content.trim();
+      if (typeof value.text?.value === 'string') return value.text.value.trim();
+    }
+    if (!Array.isArray(value)) return '';
+    return value.map(block => {
+      if (typeof block === 'string') return block;
+      if (typeof block?.text === 'string') return block.text;
+      if (typeof block?.content === 'string') return block.content;
+      if (typeof block?.text?.value === 'string') return block.text.value;
+      return '';
+    }).filter(Boolean).join('\n').trim();
+  }
+
+  async function _validateAiConnection() {
+    const btn = document.getElementById('btn-ai-validate');
+    _saveAiSettings();
+    _setAiValidated(false, 'Validating endpoint...', 'warn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Validating...'; }
+    try {
+      const visionModel = document.getElementById('ai-model')?.value?.trim();
+      const chatModel = document.getElementById('ai-chat-model')?.value?.trim();
+      const vision = await _validateOneAiModel(visionModel, 'Image analysis model');
+      const chat = chatModel && chatModel !== visionModel ? await _validateOneAiModel(chatModel, 'Chat model') : null;
+
+      aiValidation = { ok: true, vision, chat };
+      const visionCaps = (vision.capabilities || []).length ? vision.capabilities.join(', ') : 'none advertised';
+      const chatText = chat ? ` Chat model validated (${(chat.capabilities || []).join(', ') || 'none advertised'}).` : '';
+      const msg = vision.hasVision
+        ? `Image analysis model validated. Capabilities: ${visionCaps}.${chatText}`
+        : `Image analysis model found, but it does not advertise image capability. Capabilities: ${visionCaps}.${chatText}`;
+      _setAiValidated(true, msg, vision.hasVision ? 'ok' : 'warn');
+      showToast(vision.hasVision ? 'Analysis settings validated' : 'Image capability not advertised', vision.hasVision ? 'success' : 'warning');
+    } catch (err) {
+      aiValidation = null;
+      _setAiValidated(false, err.message, 'err');
+      showToast('AI validation failed', 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Validate Connection'; }
+    }
+  }
+
+  async function _validateOneAiModel(model, label) {
+    const res = await fetch('/api/ai/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: document.getElementById('ai-base-url')?.value,
+        apiKey: document.getElementById('ai-key')?.value,
+        model,
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.ok) throw new Error(json.error?.message || json.error || `HTTP ${res.status}`);
+    if (!json.modelFound) {
+      const names = (json.models || []).slice(0, 8).map(m => m.id || m.name).filter(Boolean).join(', ');
+      throw new Error(`${label} was not found. Available: ${names || 'none reported'}`);
+    }
+    return json;
   }
 
   // Gerber preview
@@ -801,14 +1290,14 @@ function _wireEvents() {
   // ── Load file handler from topbar ──────────────────────────────────────────
   document.getElementById('load-f')?.addEventListener('change', async e => {
     const f = e.target.files[0];
-    if (f) { _hideElement('landing'); await _loadFromFile(f); }
+    if (f) await _openSelectedFile(f);
     e.target.value = '';
   });
 
   // ── File loader from landing ──────────────────────────────────────────────
   document.getElementById('file-load-landing')?.addEventListener('change', async e => {
     const f = e.target.files[0];
-    if (f) { _hideElement('landing'); await _loadFromFile(f); }
+    if (f) await _openSelectedFile(f);
     e.target.value = '';
   });
 
@@ -1356,6 +1845,26 @@ async function _loadFromFile(file) {
   }
 }
 
+async function _openSelectedFile(file) {
+  if (!file) return;
+  _hideElement('landing');
+  try {
+    if (file.name.match(/\.(json|pcbm|zip)$/i)) {
+      await _loadFromFile(file);
+    } else if (file.type.startsWith('image/')) {
+      board = createBoard(file.name.replace(/\.[^.]+$/, '') || 'New Board');
+      projectName = _slugify(board.boardName || 'board') + '_' + Date.now();
+      _initCanvasForBoard(board);
+      await _uploadOrReadImage(file, 'top');
+      await _saveToServer();
+    } else {
+      showToast('Unsupported file type', 'error');
+    }
+  } catch (err) {
+    showToast('Error opening file: ' + err.message, 'error');
+  }
+}
+
 async function _uploadOrReadImage(file, side) {
   if (projectName) {
     try {
@@ -1460,6 +1969,96 @@ function _runDRC() {
   document.getElementById('tab-drc')?.classList.add('active');
 }
 
+// ─── Local AI assistant helpers ───────────────────────────────────────────────
+function _getSelectedImageSide() {
+  return document.getElementById('ai-side')?.value || 'top';
+}
+
+function _getBoardImageObject(side = _getSelectedImageSide()) {
+  const canvasInst = getCanvasInstance();
+  if (!canvasInst) return null;
+  return canvasInst.getObjects().find(o => o.type === 'image' && o.pcb?.t === 'img' && o.pcb.side === side) || null;
+}
+
+function _imageObjectToDataURL(imgObj, maxDim = 1600) {
+  return new Promise((resolve, reject) => {
+    const imgEl = imgObj?.getElement?.();
+    if (!imgEl) {
+      reject(new Error('Could not access selected image'));
+      return;
+    }
+
+    const srcW = imgEl.naturalWidth || imgEl.width;
+    const srcH = imgEl.naturalHeight || imgEl.height;
+    if (!srcW || !srcH) {
+      reject(new Error('Selected image has no readable dimensions'));
+      return;
+    }
+
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const outW = Math.max(1, Math.round(srcW * scale));
+    const outH = Math.max(1, Math.round(srcH * scale));
+    const c = document.createElement('canvas');
+    c.width = outW;
+    c.height = outH;
+    const ctx = c.getContext('2d');
+    ctx.save();
+    if (imgObj.flipX || imgObj.flipY) {
+      ctx.translate(imgObj.flipX ? outW : 0, imgObj.flipY ? outH : 0);
+      ctx.scale(imgObj.flipX ? -1 : 1, imgObj.flipY ? -1 : 1);
+    }
+    ctx.drawImage(imgEl, 0, 0, outW, outH);
+    ctx.restore();
+    resolve(c.toDataURL('image/jpeg', 0.86));
+  });
+}
+
+function _appendAiMessage(role, text) {
+  const chat = document.getElementById('ai-chat');
+  if (!chat) return;
+  const msg = document.createElement('div');
+  msg.className = `ai-msg ${role}`;
+  msg.textContent = text;
+  chat.appendChild(msg);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function _setAiValidated(ok, message, tone = 'warn') {
+  const sendBtn = document.getElementById('btn-ai-send');
+  const status = document.getElementById('ai-status');
+  if (sendBtn) sendBtn.disabled = !ok;
+  if (status) {
+    status.textContent = message;
+    status.className = `ai-status ${tone}`;
+  }
+  if (!ok) {
+    // Keep the last successful result from being reused after settings change.
+    const currentStatus = message || '';
+    if (!/Validating endpoint/i.test(currentStatus)) aiValidation = null;
+  }
+}
+
+function _loadAiSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('pcbmapper-ai-settings') || '{}');
+    if (raw.baseUrl) document.getElementById('ai-base-url').value = raw.baseUrl;
+    if (raw.model) document.getElementById('ai-model').value = raw.model;
+    if (raw.chatModel) document.getElementById('ai-chat-model').value = raw.chatModel;
+    if (raw.apiKey) document.getElementById('ai-key').value = raw.apiKey;
+  } catch { /* ignore bad local settings */ }
+}
+
+function _saveAiSettings() {
+  try {
+    localStorage.setItem('pcbmapper-ai-settings', JSON.stringify({
+      baseUrl: document.getElementById('ai-base-url')?.value || '',
+      model: document.getElementById('ai-model')?.value || '',
+      chatModel: document.getElementById('ai-chat-model')?.value || '',
+      apiKey: document.getElementById('ai-key')?.value || '',
+    }));
+  } catch { /* ignore localStorage failures */ }
+}
+
 // ─── Landing page ─────────────────────────────────────────────────────────────
 function _showLanding() {
   const landing = document.getElementById('landing');
@@ -1478,6 +2077,11 @@ function _slugify(str) {
 
 function _esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function _num(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 function _download(text, filename, type = 'text/plain') {

@@ -13,7 +13,9 @@ export function createBoard(name = 'Untitled', widthMM = 0, heightMM = 0) {
     nets: [],
     traces: [],
     pours: [],
+    silkscreen: [],
     alignPoints: { top: [], bottom: [] },
+    imageTransforms: { top: null, bottom: null },
     outline: [],
     idCounter: 1,
     gridSize: 10,
@@ -159,6 +161,9 @@ export function deleteItem(board, id) {
   // Remove trace
   const tIdx = board.traces.findIndex(t => t.id === id);
   if (tIdx !== -1) { board.traces.splice(tIdx, 1); return true; }
+  // Remove silkscreen text
+  const sIdx = (board.silkscreen || []).findIndex(s => s.id === id);
+  if (sIdx !== -1) { board.silkscreen.splice(sIdx, 1); return true; }
   // Remove pour (and its cutouts die with it)
   const pIdx = board.pours.findIndex(p => p.id === id);
   if (pIdx !== -1) { board.pours.splice(pIdx, 1); return true; }
@@ -175,6 +180,7 @@ export function findItem(board, id) {
     || board.markers.find(m => m.id === id)
     || board.nets.find(n => n.id === id)
     || board.traces.find(t => t.id === id)
+    || (board.silkscreen || []).find(s => s.id === id)
     || board.pours.find(p => p.id === id)
     || board.alignPoints.top.find(a => a.id === id)
     || board.alignPoints.bottom.find(a => a.id === id)
@@ -193,6 +199,7 @@ export function deserialize(json) {
   board.snapToGrid = raw.snapToGrid || false;
   board.units = raw.units || 'mm';
   board.layers = { ...board.layers, ...(raw.layers || {}) };
+  board.imageTransforms = { top: null, bottom: null, ...(raw.imageTransforms || {}) };
   board.components = (raw.components || []).map(c => ({ ...c, t: 'component' }));
   board.markers = (raw.markers || []).map(m => ({ ...m, t: m.t || m.type || 'marker' }));
   // Deduplicate markers by id
@@ -200,6 +207,7 @@ export function deserialize(json) {
   board.markers = board.markers.filter(m => { if (seen.has(m.id)) return false; seen.add(m.id); return true; });
   board.nets = (raw.nets || []).map(n => ({ ...n, t: 'net' }));
   board.traces = (raw.traces || []).map(t => ({ ...t, t: 'trace', layer: t.layer || 'top' }));
+  board.silkscreen = (raw.silkscreen || []).map(s => ({ ...s, t: 'silkscreen', layer: s.layer || 'top' }));
   board.pours = (raw.pours || []).map(p => ({
     ...p, t: 'pour',
     layer: p.layer || 'top',
