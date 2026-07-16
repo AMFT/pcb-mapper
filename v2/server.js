@@ -246,7 +246,16 @@ app.post('/api/ai/chat', async (req, res) => {
   const timeoutMs = 180000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const { baseUrl, apiKey, model, messages, temperature = 0.2, max_tokens = 4096, response_format = null } = req.body || {};
+    const {
+      baseUrl,
+      apiKey,
+      model,
+      messages,
+      temperature = 0.2,
+      max_tokens = 4096,
+      response_format = null,
+      chat_template_kwargs = null,
+    } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'messages must be a non-empty array' });
     }
@@ -262,6 +271,9 @@ app.post('/api/ai/chat', async (req, res) => {
       max_tokens: Math.min(Math.max(Number(max_tokens) || 4096, 256), 8192),
     };
     if (response_format) payload.response_format = response_format;
+    if (chat_template_kwargs && typeof chat_template_kwargs === 'object') {
+      payload.chat_template_kwargs = chat_template_kwargs;
+    }
 
     const upstream = await fetch(endpoint, {
       method: 'POST',

@@ -26,6 +26,7 @@ import { exportGerber } from './gerber.js';
 import { openGerberPreview, closeGerberPreview } from './gerber-preview.js';
 import { analyzeBoard, generateHeatmap, getSuggestions, acceptSuggestion, rejectSuggestion, clearSuggestions } from './trace-suggest.js';
 import { open3DViewer, close3DViewer } from './viewer3d.js';
+import { canonicalizeAnalysisGeometry } from './analysis-geometry.mjs';
 import { initDecoders } from './decoders.js';
 
 // ─── State ─────────────────────────────────────────────────────────────────────
@@ -496,6 +497,7 @@ function _wireEvents() {
   let aiChatMessages = [];
   let aiRecommendations = null;
   let aiRecommendationOverlays = [];
+  let lastAnalysisReport = null;
 
   window.doDetectTraces = () => {
     if (!board || !canvasReady) { showToast('Load a board first', 'warning'); return; }
@@ -541,12 +543,14 @@ function _wireEvents() {
       aiRecommendations = null;
       _clearAiRecommendationOverlays();
       _renderSuggestionList();
+      _clearAnalysisReport();
       showToast('Recommendations cleared', 'info');
       return;
     }
     clearSuggestions();
     _clearSuggestionOverlays();
     _renderSuggestionList();
+    _clearAnalysisReport();
     showToast('Suggestions cleared', 'info');
   });
 
@@ -571,17 +575,33 @@ function _wireEvents() {
     _clearAiRecommendationOverlays();
     aiRecommendations = null;
     lastAnalysisImageObj = imgObj;
+    lastAnalysisReport = {
+      status: 'running',
+      side: imgObj.pcb?.side || _getSelectedImageSide(),
+      startedAt: new Date().toISOString(),
+    };
+    _renderAnalysisDetails();
     showToast(`Analyzing ${imgObj.pcb?.side || 'board'} image...`, 'info', 3000);
 
+    let rawResponse = '';
     try {
-      const imgEl = imgObj.getElement();
-      const imgW = imgEl.naturalWidth || imgEl.width;
-      const imgH = imgEl.naturalHeight || imgEl.height;
-      const dataUrl = await _imageObjectToDataURL(imgObj);
+      const analysisImage = await _prepareImageForAnalysis(imgObj);
       const side = imgObj.pcb?.side || _getSelectedImageSide();
+      lastAnalysisReport = {
+        ...lastAnalysisReport,
+        image: {
+          originalWidth: analysisImage.originalWidth,
+          originalHeight: analysisImage.originalHeight,
+          transmittedWidth: analysisImage.width,
+          transmittedHeight: analysisImage.height,
+          format: analysisImage.format,
+        },
+      };
+      _renderAnalysisDetails();
       const prompt = `/no_think
 Analyze this PCB image and return ONLY valid JSON. No markdown, no prose outside JSON.
-Use pixel coordinates relative to the provided image, width ${imgW}, height ${imgH}.
+The transmitted image is ${analysisImage.width} by ${analysisImage.height} pixels.
+Return every x, y, width, and height as a normalized number from 0 to 1 relative to this transmitted image.
 Schema:
 {
   "image_visible": boolean,
@@ -593,10 +613,10 @@ Schema:
   "outline": [{"x": number, "y": number}],
   "notes": [string]
 }
-If a PCB is visible, return approximate recommendations even if confidence is low. Do not return empty geometry just because exact placement is hard. Use confidence to express uncertainty. Only return empty arrays if the image is not visible or not a PCB. Selected side: ${side}.`;
+If a PCB is visible, return approximate recommendations even if confidence is low. Do not return empty geometry just because exact placement is hard. Use confidence to express uncertainty. Return at most 24 holes, 24 pads, 20 traces, and 16 silkscreen items, prioritizing the clearest geometry. Only return empty arrays if the image is not visible or not a PCB. Selected side: ${side}.`;
       const emptySchema = '{"image_visible":false,"reason":"image was not visible to the model","holes":[],"pads":[],"traces":[],"silkscreen":[],"outline":[],"notes":["explain why no geometry was returned"]}';
 
-      const raw = await _callAiChat({
+      rawResponse = await _callAiChat({
         model: document.getElementById('ai-model')?.value,
         stage: 'analysis',
         jsonMode: true,
@@ -606,36 +626,66 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
             role: 'user',
             content: [
               { type: 'text', text: `${prompt}\nIf there are no confident recommendations, return exactly this shape with notes as needed: ${emptySchema}` },
-              { type: 'image_url', image_url: { url: dataUrl } },
+              { type: 'image_url', image_url: { url: analysisImage.dataUrl } },
             ],
           },
         ],
       });
 
-      const parsed = await _parseOrRepairAiJson(raw, prompt);
-      aiRecommendations = _normalizeAiRecommendations(parsed, imgObj);
+      const parseResult = await _parseOrRepairAiJson(rawResponse, prompt);
+      const canonical = canonicalizeAnalysisGeometry(parseResult.value, analysisImage);
+      aiRecommendations = _normalizeAiRecommendations(canonical.geometry, imgObj);
+      lastAnalysisReport = {
+        ...lastAnalysisReport,
+        status: canonical.diagnostics.acceptedTotal ? 'recommendations' : 'fallback',
+        completedAt: new Date().toISOString(),
+        accepted: canonical.diagnostics.accepted,
+        rejected: canonical.diagnostics.rejected,
+        sourceKeys: canonical.diagnostics.sourceKeys,
+        imageVisible: canonical.geometry.imageVisible,
+        reason: canonical.geometry.reason,
+        notes: canonical.geometry.notes,
+        modelPath: parseResult.usedRepair ? 'Image analysis + summary conversion' : 'Image analysis JSON',
+        rawPreview: _analysisResponsePreview(rawResponse, parseResult.repairedText),
+      };
       _drawAiRecommendationOverlays(aiRecommendations);
       _renderSuggestionList();
+      _renderAnalysisDetails();
       const total = _countAiRecommendations(aiRecommendations);
       if (!total) {
-        showToast('Model returned no geometry; trying pixel detector fallback...', 'warning');
+        showToast('Image analysis returned no geometry; trying pixel detector fallback...', 'warning');
         aiRecommendations = null;
         _clearAiRecommendationOverlays();
-        _runTraceDetection();
+        _runTraceDetection({ preserveReport: true });
         return;
       }
       showToast(`Found ${total} recommendation${total === 1 ? '' : 's'}`, total ? 'success' : 'info');
     } catch (err) {
-      showToast('Analyze failed: ' + err.message, 'error');
-      const el = document.getElementById('suggest-results');
-      if (el) el.innerHTML = `<p style="color:#ff6666;font-size:11px">${_esc(err.message)}</p>`;
+      lastAnalysisReport = {
+        ...lastAnalysisReport,
+        status: 'fallback',
+        completedAt: new Date().toISOString(),
+        error: err.message,
+        modelPath: err.repairedText ? 'Image analysis + failed summary conversion' : 'Image analysis',
+        rawPreview: _analysisResponsePreview(rawResponse, err.repairedText),
+      };
+      _renderAnalysisDetails();
+      showToast('Image model output was unusable; running pixel fallback...', 'warning');
+      _runTraceDetection({ preserveReport: true });
     } finally {
       if (analyzeBtn) { analyzeBtn.disabled = false; analyzeBtn.textContent = '🔍 Analyze Board Image'; }
     }
   }
 
-  function _runTraceDetection() {
+  function _runTraceDetection({ preserveReport = false } = {}) {
     if (!board) return;
+    if (!preserveReport) {
+      lastAnalysisReport = {
+        status: 'pixel-analysis',
+        side: _getSelectedImageSide(),
+        startedAt: new Date().toISOString(),
+      };
+    }
     syncPositions();
 
     // Find the board image on the canvas
@@ -674,24 +724,22 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
 
     const threshold = (parseInt(document.getElementById('detect-threshold')?.value || 25)) / 100;
 
-    // Scale marker positions to image coordinates
-    // The image might be scaled/offset on the canvas
-    const imgLeft = imgObj.left || 0;
-    const imgTop = imgObj.top || 0;
-    const imgScaleX = (imgObj.scaleX || 1);
-    const imgScaleY = (imgObj.scaleY || 1);
-    const flipX = !!imgObj.flipX;
-    const flipY = !!imgObj.flipY;
+    // Map through the full image transform, including rotation and reflection.
     const imgW = imgEl.naturalWidth || imgEl.width;
     const imgH = imgEl.naturalHeight || imgEl.height;
 
     const imageMarkers = markers.map(m => ({
       ...m,
-      x: flipX ? imgW - ((m.x - imgLeft) / imgScaleX) : (m.x - imgLeft) / imgScaleX,
-      y: flipY ? imgH - ((m.y - imgTop) / imgScaleY) : (m.y - imgTop) / imgScaleY,
+      ..._canvasPointToImageSource(m, imgObj, imgW, imgH),
     })).filter(m => m.x >= 0 && m.x < imgW && m.y >= 0 && m.y < imgH);
 
     if (imageMarkers.length < 2) {
+      lastAnalysisReport = {
+        ...lastAnalysisReport,
+        status: 'needs-markers',
+        pixel: { markerCount: imageMarkers.length, threshold, suggestions: 0 },
+      };
+      _renderAnalysisDetails();
       showToast('Need at least 2 markers on the board image to detect traces', 'warning');
       return;
     }
@@ -701,10 +749,7 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
 
     // Convert suggestion paths back to canvas coordinates
     results.forEach(sug => {
-      sug.canvasPath = sug.path.map(p => ({
-        x: (flipX ? imgW - p.x : p.x) * imgScaleX + imgLeft,
-        y: (flipY ? imgH - p.y : p.y) * imgScaleY + imgTop,
-      }));
+      sug.canvasPath = sug.path.map(p => _imageSourcePointToCanvas(p, imgObj, imgW, imgH));
     });
 
     _clearSuggestionOverlays();
@@ -712,6 +757,13 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     _renderSuggestionList();
 
     const count = results.length;
+    lastAnalysisReport = {
+      ...lastAnalysisReport,
+      status: count ? 'pixel-suggestions' : 'no-geometry',
+      completedAt: new Date().toISOString(),
+      pixel: { markerCount: imageMarkers.length, threshold, suggestions: count },
+    };
+    _renderAnalysisDetails();
     showToast(`Found ${count} potential trace${count !== 1 ? 's' : ''}`, count ? 'success' : 'info');
   }
 
@@ -873,9 +925,9 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
 
   async function _parseOrRepairAiJson(raw, schemaPrompt) {
     try {
-      return _parseAiJson(raw);
+      return { value: _parseAiJson(raw), usedRepair: false, repairedText: '' };
     } catch (firstErr) {
-      const repairModel = document.getElementById('ai-chat-model')?.value?.trim() || document.getElementById('ai-model')?.value?.trim();
+      const repairModel = document.getElementById('ai-chat-model')?.value?.trim();
       if (!repairModel) throw firstErr;
       showToast('Model returned text; converting to JSON...', 'warning');
       const repaired = await _callAiChat({
@@ -883,27 +935,41 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
         stage: 'json repair',
         jsonMode: true,
         messages: [
-          { role: 'system', content: 'Convert PCB analysis text into the requested JSON schema. Return only valid JSON. No markdown.' },
-          { role: 'user', content: `${schemaPrompt}\n\nSource model response:\n${String(raw || '').slice(0, 12000)}` },
+          { role: 'system', content: '/no_think\nConvert PCB analysis text into the requested JSON schema. Return only valid JSON. No markdown or reasoning.' },
+          { role: 'user', content: `/no_think\n${schemaPrompt}\n\nExtract only geometry supported by this source model response:\n${String(raw || '').slice(0, 12000)}` },
         ],
       });
-      return _parseAiJson(repaired);
+      try {
+        return { value: _parseAiJson(repaired), usedRepair: true, repairedText: repaired };
+      } catch (repairErr) {
+        repairErr.repairedText = repaired;
+        throw repairErr;
+      }
     }
+  }
+
+  function _analysisResponsePreview(imageText, repairedText = '') {
+    const sections = [];
+    if (imageText) sections.push(`Image analysis response:\n${String(imageText).slice(0, 2800)}`);
+    if (repairedText) sections.push(`Summary conversion response:\n${String(repairedText).slice(0, 1200)}`);
+    return sections.join('\n\n').slice(0, 4000);
   }
 
   function _normalizeAiRecommendations(raw, imgObj) {
     const imgEl = imgObj.getElement();
     const imgW = imgEl.naturalWidth || imgEl.width;
     const imgH = imgEl.naturalHeight || imgEl.height;
-    const toCanvas = p => _imagePointToCanvas(p, imgObj, imgW, imgH);
+    const toCanvas = p => _displayNormalizedPointToCanvas(p, imgObj, imgW, imgH);
+    const widthToCanvas = value => Math.max(1, _num(value, 0) * imgW * Math.abs(imgObj.scaleX || 1));
+    const heightToCanvas = value => Math.max(1, _num(value, 0) * imgH * Math.abs(imgObj.scaleY || 1));
     return {
       holes: (raw.holes || []).map((h, i) => ({ ...h, ...toCanvas(h), id: `ai_h_${i}`, confidence: _num(h.confidence, 0.5) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
-      pads: (raw.pads || []).map((p, i) => ({ ...p, ...toCanvas(p), id: `ai_p_${i}`, confidence: _num(p.confidence, 0.5), w: _num(p.w, 14), h: _num(p.h, 8) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      pads: (raw.pads || []).map((p, i) => ({ ...p, ...toCanvas(p), id: `ai_p_${i}`, confidence: _num(p.confidence, 0.5), w: widthToCanvas(p.w), h: heightToCanvas(p.h) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
       traces: (raw.traces || []).map((t, i) => ({
         ...t,
         id: `ai_t_${i}`,
         confidence: _num(t.confidence, 0.5),
-        width: _num(t.width, 3),
+        width: widthToCanvas(t.width),
         points: (t.points || []).map(p => toCanvas(p)).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
       })).filter(t => t.points.length >= 2),
       silkscreen: (raw.silkscreen || []).map((s, i) => ({ ...s, ...toCanvas(s), id: `ai_s_${i}`, confidence: _num(s.confidence, 0.5), angle: _num(s.angle, 0), text: String(s.text || '').slice(0, 32) })).filter(s => s.text && Number.isFinite(s.x) && Number.isFinite(s.y)),
@@ -916,16 +982,27 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     };
   }
 
-  function _imagePointToCanvas(p, imgObj, imgW, imgH) {
-    let x = _num(p.x, NaN);
-    let y = _num(p.y, NaN);
-    if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { x *= imgW; y *= imgH; }
-    if (imgObj.flipX) x = imgW - x;
-    if (imgObj.flipY) y = imgH - y;
-    return {
-      x: x * (imgObj.scaleX || 1) + (imgObj.left || 0),
-      y: y * (imgObj.scaleY || 1) + (imgObj.top || 0),
-    };
+  function _displayNormalizedPointToCanvas(p, imgObj, imgW, imgH) {
+    const displayedX = _num(p.x, NaN) * imgW;
+    const displayedY = _num(p.y, NaN) * imgH;
+    return _imageSourcePointToCanvas({
+      x: imgObj.flipX ? imgW - displayedX : displayedX,
+      y: imgObj.flipY ? imgH - displayedY : displayedY,
+    }, imgObj, imgW, imgH);
+  }
+
+  function _imageSourcePointToCanvas(p, imgObj, imgW, imgH) {
+    const point = fabric.util.transformPoint(
+      new fabric.Point(_num(p.x, NaN) - imgW / 2, _num(p.y, NaN) - imgH / 2),
+      imgObj.calcTransformMatrix(),
+    );
+    return { x: point.x, y: point.y };
+  }
+
+  function _canvasPointToImageSource(p, imgObj, imgW, imgH) {
+    const inverse = fabric.util.invertTransform(imgObj.calcTransformMatrix());
+    const point = fabric.util.transformPoint(new fabric.Point(p.x, p.y), inverse);
+    return { x: point.x + imgW / 2, y: point.y + imgH / 2 };
   }
 
   function _drawAiRecommendationOverlays(rec) {
@@ -985,6 +1062,63 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     return (rec.holes || []).length + (rec.pads || []).length + (rec.traces || []).length + (rec.silkscreen || []).length + ((rec.outline || []).length >= 3 ? 1 : 0);
   }
 
+  function _renderAnalysisDetails() {
+    const details = document.getElementById('analysis-details');
+    const content = document.getElementById('analysis-details-content');
+    if (!details || !content) return;
+    const report = lastAnalysisReport;
+    if (!report) {
+      details.style.display = 'none';
+      content.innerHTML = '';
+      return;
+    }
+
+    const accepted = report.accepted || {};
+    const acceptedText = ['holes', 'pads', 'traces', 'silkscreen', 'outline']
+      .map(key => `${key} ${accepted[key] || 0}`)
+      .join(', ');
+    const imageText = report.image
+      ? `${report.image.transmittedWidth}x${report.image.transmittedHeight} ${report.image.format} from ${report.image.originalWidth}x${report.image.originalHeight}`
+      : 'Preparing image';
+    const rows = [
+      ['Status', _analysisStatusLabel(report.status)],
+      ['Side', report.side || 'unknown'],
+      ['Image', imageText],
+      ['Model path', report.modelPath || 'Image analysis'],
+      ['Accepted', acceptedText],
+      ['Pixel fallback', report.pixel ? `${report.pixel.suggestions} suggestion(s), ${report.pixel.markerCount} marker(s), threshold ${report.pixel.threshold}` : 'not run'],
+    ];
+    const rejectionText = (report.rejected || []).slice(0, 12)
+      .map(item => `${_esc(item.kind)}[${_esc(item.index)}]: ${_esc(item.reason)}`)
+      .join('<br>');
+    const notes = [report.reason, ...(report.notes || [])].filter(Boolean).map(_esc).join('<br>');
+    content.innerHTML = `
+      <div class="analysis-details-grid">${rows.map(([label, value]) => `<strong>${_esc(label)}</strong><span>${_esc(value)}</span>`).join('')}</div>
+      ${report.error ? `<div class="analysis-rejections">${_esc(report.error)}</div>` : ''}
+      ${rejectionText ? `<div class="analysis-rejections"><strong>Rejected geometry</strong><br>${rejectionText}</div>` : ''}
+      ${notes ? `<div style="margin-top:6px;line-height:1.4"><strong>Notes</strong><br>${notes}</div>` : ''}
+      ${report.rawPreview ? `<details style="margin-top:6px"><summary>Response preview</summary><pre class="analysis-raw">${_esc(report.rawPreview)}</pre></details>` : ''}`;
+    details.style.display = 'block';
+  }
+
+  function _analysisStatusLabel(status) {
+    return ({
+      running: 'Analyzing image',
+      recommendations: 'Geometry recommendations ready',
+      fallback: 'No accepted geometry; running pixel fallback',
+      'pixel-analysis': 'Running pixel analysis',
+      'pixel-suggestions': 'Pixel trace suggestions ready',
+      'needs-markers': 'Pixel analysis needs at least two markers',
+      'no-geometry': 'No usable geometry found',
+      error: 'Analysis failed',
+    })[status] || status || 'unknown';
+  }
+
+  function _clearAnalysisReport() {
+    lastAnalysisReport = null;
+    _renderAnalysisDetails();
+  }
+
   function _toggleHeatmap(show) {
     const canvasInst = getCanvasInstance();
     if (!canvasInst) return;
@@ -1004,8 +1138,11 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
           top: target?.top || 0,
           scaleX: target?.scaleX || 1,
           scaleY: target?.scaleY || 1,
+          angle: target?.angle || 0,
           flipX: !!target?.flipX,
           flipY: !!target?.flipY,
+          originX: target?.originX || 'left',
+          originY: target?.originY || 'top',
           selectable: false, evented: false,
           opacity: 0.5,
         });
@@ -1045,7 +1182,7 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     _appendAiMessage('system', `Sending ${imgObj.pcb?.side || 'selected'} image to ${visionModelName}...`);
 
     try {
-      const dataUrl = await _imageObjectToDataURL(imgObj);
+      const analysisImage = await _prepareImageForAnalysis(imgObj);
       const side = imgObj.pcb?.side || _getSelectedImageSide();
       const transformNote = `Selected side: ${side}. Canvas transform: flipX=${!!imgObj.flipX}, flipY=${!!imgObj.flipY}, scaleX=${imgObj.scaleX || 1}, scaleY=${imgObj.scaleY || 1}.`;
       const visionMessages = [
@@ -1057,7 +1194,7 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
           role: 'user',
           content: [
             { type: 'text', text: `${transformNote}\n\nAnalyze the PCB image for this user request:\n${prompt}` },
-            { type: 'image_url', image_url: { url: dataUrl } },
+            { type: 'image_url', image_url: { url: analysisImage.dataUrl } },
           ],
         },
       ];
@@ -1115,8 +1252,9 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
         model,
         messages,
         temperature: jsonMode ? 0.1 : 0.2,
-        max_tokens: jsonMode ? 4096 : 1400,
+        max_tokens: jsonMode ? 2048 : 1400,
         response_format: jsonMode ? { type: 'json_object' } : null,
+        chat_template_kwargs: jsonMode ? { enable_thinking: false } : null,
       }),
         signal: controller.signal,
       });
@@ -1157,7 +1295,7 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
 
     const finishReason = choice.finish_reason || response?.finish_reason || 'unknown';
     if (finishReason === 'length') {
-      throw new Error('The model used its full output budget before returning JSON. Re-run the analysis; thinking has now been disabled and the output budget increased.');
+      throw new Error('The model used its output budget before returning JSON. Reduce requested geometry or use the dedicated segmentation service.');
     }
     const messageFields = Object.keys(message).filter(key => key !== 'role').join(', ') || 'none';
     throw new Error(`The model finished without response text (finish reason: ${finishReason}; message fields: ${messageFields}).`);
@@ -1187,8 +1325,23 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     if (btn) { btn.disabled = true; btn.textContent = 'Validating...'; }
     try {
       const visionModel = document.getElementById('ai-model')?.value?.trim();
-      const chatModel = document.getElementById('ai-chat-model')?.value?.trim();
+      const chatModelEl = document.getElementById('ai-chat-model');
+      let chatModel = chatModelEl?.value?.trim();
       const vision = await _validateOneAiModel(visionModel, 'Image analysis model');
+      if (!chatModel) {
+        const suggested = (vision.models || []).find(candidate => {
+          const id = candidate.id || candidate.name;
+          const caps = (candidate.capabilities || []).map(value => String(value).toLowerCase());
+          return id && id !== visionModel
+            && caps.some(cap => /completion|chat|text/.test(cap))
+            && !caps.some(cap => /vision|image|multimodal/.test(cap));
+        });
+        chatModel = suggested?.id || suggested?.name || '';
+        if (chatModel && chatModelEl) {
+          chatModelEl.value = chatModel;
+          _saveAiSettings();
+        }
+      }
       const chat = chatModel && chatModel !== visionModel ? await _validateOneAiModel(chatModel, 'Chat model') : null;
 
       aiValidation = { ok: true, vision, chat };
@@ -1980,7 +2133,7 @@ function _getBoardImageObject(side = _getSelectedImageSide()) {
   return canvasInst.getObjects().find(o => o.type === 'image' && o.pcb?.t === 'img' && o.pcb.side === side) || null;
 }
 
-function _imageObjectToDataURL(imgObj, maxDim = 1600) {
+function _prepareImageForAnalysis(imgObj, maxDim = 1024) {
   return new Promise((resolve, reject) => {
     const imgEl = imgObj?.getElement?.();
     if (!imgEl) {
@@ -2009,7 +2162,14 @@ function _imageObjectToDataURL(imgObj, maxDim = 1600) {
     }
     ctx.drawImage(imgEl, 0, 0, outW, outH);
     ctx.restore();
-    resolve(c.toDataURL('image/jpeg', 0.86));
+    resolve({
+      dataUrl: c.toDataURL('image/png'),
+      width: outW,
+      height: outH,
+      originalWidth: srcW,
+      originalHeight: srcH,
+      format: 'PNG',
+    });
   });
 }
 
