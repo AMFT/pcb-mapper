@@ -30,6 +30,7 @@ import { canonicalizeAnalysisGeometry } from './analysis-geometry.mjs';
 import { buildSam2Prompts, sam2MasksToGeometry } from './sam2-geometry.mjs';
 import { createAnalysisTiles, mapTileGeometryToImage, mergeAnalysisGeometry } from './analysis-tiles.mjs';
 import { analyzeHierarchicalImage } from './hierarchical-analysis.mjs';
+import { analysisSideForLayer, normalizeAnalysisSide, recommendationSide } from './analysis-side.mjs';
 import { initDecoders } from './decoders.js';
 
 // ─── State ─────────────────────────────────────────────────────────────────────
@@ -272,6 +273,7 @@ function _wireEvents() {
   on('layerChange', ({ layer }) => {
     if (!canvasReady) return;
     setLayer(layer);
+    _syncAnalysisSideFromLayer(layer);
   });
 
   // ── Undo / Redo ────────────────────────────────────────────────────────────
@@ -572,7 +574,8 @@ function _wireEvents() {
     }
 
     syncPositions();
-    const imgObj = _getBoardImageObject();
+    const requestedSide = _getSelectedImageSide();
+    const imgObj = _getBoardImageObject(requestedSide);
     if (!imgObj) {
       showToast(`No ${_getSelectedImageSide()} image loaded — load a photo first`, 'warning');
       return;
@@ -588,7 +591,7 @@ function _wireEvents() {
     lastAnalysisImageObj = imgObj;
     lastAnalysisReport = {
       status: 'running',
-      side: imgObj.pcb?.side || _getSelectedImageSide(),
+      side: requestedSide,
       startedAt: new Date().toISOString(),
     };
     _renderAnalysisDetails();
@@ -597,7 +600,7 @@ function _wireEvents() {
     let rawResponse = '';
     try {
       const analysisImage = await _prepareImageForAnalysis(imgObj, 2048);
-      const side = imgObj.pcb?.side || _getSelectedImageSide();
+      const side = requestedSide;
       _showAnalysisSide(side);
       lastAnalysisReport = {
         ...lastAnalysisReport,
@@ -713,7 +716,7 @@ function _wireEvents() {
         showToast('Analysis returned no usable geometry; trying marker-based fallback...', 'warning');
         aiRecommendations = null;
         _clearAiRecommendationOverlays();
-        _runTraceDetection({ preserveReport: true });
+        _runTraceDetection({ preserveReport: true, side: requestedSide });
         return;
       }
       showToast(`Found ${total} recommendation${total === 1 ? '' : 's'}`, total ? 'success' : 'info');
@@ -728,18 +731,19 @@ function _wireEvents() {
       };
       _renderAnalysisDetails();
       showToast('Board analysis was unusable; running pixel fallback...', 'warning');
-      _runTraceDetection({ preserveReport: true });
+      _runTraceDetection({ preserveReport: true, side: requestedSide });
     } finally {
       if (analyzeBtn) { analyzeBtn.disabled = false; analyzeBtn.textContent = 'Analyze Board Image'; }
     }
   }
 
-  function _runTraceDetection({ preserveReport = false } = {}) {
+  function _runTraceDetection({ preserveReport = false, side = _getSelectedImageSide() } = {}) {
+    const requestedSide = normalizeAnalysisSide(side);
     if (!board) return;
     if (!preserveReport) {
       lastAnalysisReport = {
         status: 'pixel-analysis',
-        side: _getSelectedImageSide(),
+        side: requestedSide,
         startedAt: new Date().toISOString(),
       };
     }
@@ -749,9 +753,9 @@ function _wireEvents() {
     const canvasInst = getCanvasInstance();
     if (!canvasInst) return;
 
-    const imgObj = _getBoardImageObject();
+    const imgObj = _getBoardImageObject(requestedSide);
     if (!imgObj) {
-      showToast(`No ${_getSelectedImageSide()} image loaded — load a photo first`, 'warning');
+      showToast(`No ${requestedSide} image loaded — load a photo first`, 'warning');
       return;
     }
     lastAnalysisImageObj = imgObj;
@@ -1145,6 +1149,7 @@ Return only this JSON shape: ${schema}`;
     const widthToCanvas = value => Math.max(1, _num(value, 0) * imgW * Math.abs(imgObj.scaleX || 1));
     const heightToCanvas = value => Math.max(1, _num(value, 0) * imgH * Math.abs(imgObj.scaleY || 1));
     return {
+      side: normalizeAnalysisSide(imgObj.pcb?.side),
       holes: (raw.holes || []).map((h, i) => ({ ...h, ...toCanvas(h), id: `ai_h_${i}`, kind: 'hole', decision: 'pending', confidence: _num(h.confidence, 0.5) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
       pads: (raw.pads || []).map((p, i) => ({ ...p, ...toCanvas(p), id: `ai_p_${i}`, kind: 'pad', decision: 'pending', confidence: _num(p.confidence, 0.5), w: widthToCanvas(p.w), h: heightToCanvas(p.h) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
       traces: (raw.traces || []).map((t, i) => ({
@@ -1225,6 +1230,7 @@ Return only this JSON shape: ${schema}`;
     overlay._recommendationId = item.id;
     overlay._recommendationColor = color;
     overlay._recommendationStrokeWidth = overlay.strokeWidth || 2;
+    overlay.pcb = { t: 'analysis-recommendation', layer: recommendationSide(aiRecommendations, lastAnalysisImageObj?.pcb?.side) };
     aiRecommendationOverlays.push(overlay);
     aiRecommendationOverlayById.set(item.id, overlay);
     canvasInst.add(overlay);
@@ -1292,7 +1298,7 @@ Return only this JSON shape: ${schema}`;
   }
 
   function _materializeAiRecommendation(entry) {
-    const layer = _getSelectedImageSide();
+    const layer = recommendationSide(aiRecommendations, lastAnalysisImageObj?.pcb?.side, _getSelectedImageSide());
     const item = entry.item;
     if (entry.kind === 'hole') {
       const markerType = item.type === 'through-hole' ? 'hole' : item.type === 'testpoint' ? 'testpoint' : 'via';
@@ -1455,6 +1461,7 @@ Return only this JSON shape: ${schema}`;
       opacity: 0.72,
     });
     overlay._isAnalysisMap = true;
+    overlay.pcb = { t: 'analysis-map', layer: normalizeAnalysisSide(target.pcb?.side) };
     canvasInst.add(overlay);
     const targetIndex = canvasInst.getObjects().indexOf(target);
     if (targetIndex >= 0) canvasInst.moveTo(overlay, targetIndex + 1);
@@ -1804,6 +1811,7 @@ Return only this JSON shape: ${schema}`;
   // ── Layer selector ────────────────────────────────────────────────────────
   document.getElementById('layer-select')?.addEventListener('change', e => {
     if (canvasReady) setLayer(e.target.value);
+    _syncAnalysisSideFromLayer(e.target.value);
   });
 
   // ── Landing buttons ───────────────────────────────────────────────────────
@@ -2471,14 +2479,23 @@ function _runDRC() {
 
 // ─── Local AI assistant helpers ───────────────────────────────────────────────
 function _getSelectedImageSide() {
-  return document.getElementById('ai-side')?.value || 'top';
+  return normalizeAnalysisSide(document.getElementById('ai-side')?.value);
 }
 
 function _showAnalysisSide(side) {
-  const selected = side === 'bottom' ? 'bottom' : 'top';
+  const selected = normalizeAnalysisSide(side);
+  const analysisSide = document.getElementById('ai-side');
   const layerSelect = document.getElementById('layer-select');
+  if (analysisSide) analysisSide.value = selected;
   if (layerSelect) layerSelect.value = selected;
   if (canvasReady) setLayer(selected);
+}
+
+function _syncAnalysisSideFromLayer(layer) {
+  const analysisSide = document.getElementById('ai-side');
+  const selected = analysisSideForLayer(layer, analysisSide?.value);
+  if (analysisSide) analysisSide.value = selected;
+  return selected;
 }
 
 function _getBoardImageObject(side = _getSelectedImageSide()) {
