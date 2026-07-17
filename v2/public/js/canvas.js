@@ -52,6 +52,8 @@ let gridSize = 10;
 export function initCanvas(canvasElementId, boardData, callbacks = {}) {
   board = boardData;
   cb = callbacks;
+  topImg = null;
+  botImg = null;
   gridSize = board.gridSize || 10;
   snapToGrid = board.snapToGrid || false;
 
@@ -145,9 +147,27 @@ export function setLayer(layer) {
 }
 
 // ─── Board images ─────────────────────────────────────────────────────────────
-export function loadBoardImage(side, imageUrl) {
-  return new Promise(resolve => {
-    fabric.Image.fromURL(imageUrl, img => {
+export async function loadBoardImage(side, imageUrl) {
+  let resolvedUrl = imageUrl;
+  let objectUrl = '';
+  if (!String(imageUrl).startsWith('data:')) {
+    const response = await fetch(imageUrl, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Could not load ${side} image (HTTP ${response.status})`);
+    objectUrl = URL.createObjectURL(await response.blob());
+    resolvedUrl = objectUrl;
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      reject(new Error(`Timed out loading ${side} image`));
+    }, 15000);
+    fabric.Image.fromURL(resolvedUrl, (img, isError) => {
+      clearTimeout(timer);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (isError || !img) {
+        reject(new Error(`Could not decode ${side} image`));
+        return;
+      }
       img.set({ left: 0, top: 0, selectable: false, evented: false, opacity: 0.85 });
       img.pcb = { t: 'img', side };
       applyStoredImageTransform(img, side);
@@ -1196,6 +1216,25 @@ export function rebuildCanvas(boardData) {
 
   // Silkscreen text
   (board.silkscreen || []).forEach(s => {
+    if (s.shape === 'region' && s.w > 0 && s.h > 0) {
+      const region = new fabric.Rect({
+        left: s.x || 0,
+        top: s.y || 0,
+        width: s.w,
+        height: s.h,
+        angle: s.angle || 0,
+        fill: 'rgba(255,255,255,0.08)',
+        stroke: s.layer === 'bottom' ? '#ffdddd' : '#ffffff',
+        strokeWidth: 1,
+        selectable: currentTool === 'select',
+        hasControls: false,
+        originX: 'center',
+        originY: 'center',
+      });
+      region.pcb = { ...s, t: 'silkscreen' };
+      canvas.add(region);
+      return;
+    }
     if (!s.text) return;
     const txt = new fabric.Text(s.text, {
       left: s.x || 0,

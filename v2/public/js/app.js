@@ -27,6 +27,9 @@ import { openGerberPreview, closeGerberPreview } from './gerber-preview.js';
 import { analyzeBoard, generateHeatmap, getSuggestions, acceptSuggestion, rejectSuggestion, clearSuggestions } from './trace-suggest.js';
 import { open3DViewer, close3DViewer } from './viewer3d.js';
 import { canonicalizeAnalysisGeometry } from './analysis-geometry.mjs';
+import { buildSam2Prompts, sam2MasksToGeometry } from './sam2-geometry.mjs';
+import { createAnalysisTiles, mapTileGeometryToImage, mergeAnalysisGeometry } from './analysis-tiles.mjs';
+import { detectImageFeatureCandidates } from './image-feature-candidates.mjs';
 import { initDecoders } from './decoders.js';
 
 // ─── State ─────────────────────────────────────────────────────────────────────
@@ -36,6 +39,7 @@ let autoSaveTimer = null;
 let canvasReady = false;
 let aiValidation = null;
 const API = '/api/projects';
+const FEATURE_CALIBRATION_KEY = 'pcbmapper-feature-calibration-v1';
 
 // ─── Bootstrap ────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
@@ -128,9 +132,7 @@ async function _loadRecentBoards() {
         projectName = path;
         _hideElement('landing');
         _initCanvasForBoard(board);
-        const meta = boards.find(b => b.path === path);
-        if (meta?.hasTopImage) await loadBoardImage('top', `${API}/${path}/images/top?t=${Date.now()}`);
-        if (meta?.hasBottomImage) await loadBoardImage('bottom', `${API}/${path}/images/bottom?t=${Date.now()}`);
+        await _loadPersistedProjectImages(path);
         showToast(`Opened "${board.boardName}"`, 'success');
       } catch (e) {
         showToast('Failed to open: ' + e.message, 'error');
@@ -240,10 +242,7 @@ function _wireEvents() {
       _hideElement('landing');
       _initCanvasForBoard(board);
       // Load server images
-      const list = await _apiGet(API).catch(() => []);
-      const meta = list.find(p => p.name === path);
-      if (meta?.hasTopImage) await loadBoardImage('top', `${API}/${path}/images/top?t=${Date.now()}`);
-      if (meta?.hasBottomImage) await loadBoardImage('bottom', `${API}/${path}/images/bottom?t=${Date.now()}`);
+      await _loadPersistedProjectImages(path);
       showToast(`Opened "${board.boardName}"`, 'success');
     } catch (err) {
       showToast('Failed to open: ' + err.message, 'error');
@@ -497,6 +496,7 @@ function _wireEvents() {
   let aiChatMessages = [];
   let aiRecommendations = null;
   let aiRecommendationOverlays = [];
+  let aiRecommendationOverlayById = new Map();
   let lastAnalysisReport = null;
 
   window.doDetectTraces = () => {
@@ -510,13 +510,19 @@ function _wireEvents() {
   };
 
   document.getElementById('btn-analyze')?.addEventListener('click', () => _runModelBoardAnalysis());
+  document.getElementById('ai-side')?.addEventListener('change', event => _showAnalysisSide(event.target.value));
 
-  _loadAiSettings();
-  _setAiValidated(false, 'Validate the endpoint before sending an image.', 'warn');
+  _setAiValidated(false, 'Checking analysis engine...', 'warn');
+  _validateAiConnection({ silent: true });
   document.getElementById('btn-ai-validate')?.addEventListener('click', () => _validateAiConnection());
   document.getElementById('btn-ai-send')?.addEventListener('click', () => _sendAiChat());
-  ['ai-base-url', 'ai-model', 'ai-chat-model', 'ai-key'].forEach(id => {
-    document.getElementById(id)?.addEventListener('input', () => _setAiValidated(false, 'Connection settings changed. Validate again.', 'warn'));
+  _loadFeatureCalibrationUi();
+  document.querySelectorAll('[data-sample-color]').forEach(button => {
+    button.addEventListener('click', () => _beginFeatureColorSample(button.dataset.sampleColor));
+  });
+  document.querySelectorAll('.feature-calibration input').forEach(input => {
+    input.addEventListener('input', () => _saveFeatureCalibrationUi());
+    input.addEventListener('change', () => _saveFeatureCalibrationUi());
   });
 
   document.getElementById('detect-threshold')?.addEventListener('input', (e) => {
@@ -540,11 +546,11 @@ function _wireEvents() {
 
   document.getElementById('btn-reject-all')?.addEventListener('click', () => {
     if (aiRecommendations) {
-      aiRecommendations = null;
-      _clearAiRecommendationOverlays();
+      const pending = _aiRecommendationEntries(aiRecommendations).filter(entry => entry.decision === 'pending');
+      pending.forEach(entry => _setAiRecommendationDecision(entry.id, 'rejected'));
+      pending.forEach(entry => _styleAiRecommendationOverlay(entry.id, false));
       _renderSuggestionList();
-      _clearAnalysisReport();
-      showToast('Recommendations cleared', 'info');
+      showToast(`${pending.length} recommendation${pending.length === 1 ? '' : 's'} rejected`, 'info');
       return;
     }
     clearSuggestions();
@@ -557,9 +563,11 @@ function _wireEvents() {
   async function _runModelBoardAnalysis() {
     if (!board) return;
     if (!aiValidation?.ok) {
-      showToast('Validate analysis settings first', 'warning');
-      _setAiValidated(false, 'Validate analysis settings before running Analyze Board Image.', 'warn');
-      return;
+      const ready = await _validateAiConnection({ silent: true });
+      if (!ready) {
+        showToast('Analysis engine is not ready', 'warning');
+        return;
+      }
     }
 
     syncPositions();
@@ -585,8 +593,9 @@ function _wireEvents() {
 
     let rawResponse = '';
     try {
-      const analysisImage = await _prepareImageForAnalysis(imgObj);
+      const analysisImage = await _prepareImageForAnalysis(imgObj, 2048);
       const side = imgObj.pcb?.side || _getSelectedImageSide();
+      _showAnalysisSide(side);
       lastAnalysisReport = {
         ...lastAnalysisReport,
         image: {
@@ -598,62 +607,99 @@ function _wireEvents() {
         },
       };
       _renderAnalysisDetails();
-      const prompt = `/no_think
-Analyze this PCB image and return ONLY valid JSON. No markdown, no prose outside JSON.
-The transmitted image is ${analysisImage.width} by ${analysisImage.height} pixels.
-Return every x, y, width, and height as a normalized number from 0 to 1 relative to this transmitted image.
-Schema:
-{
-  "image_visible": boolean,
-  "reason": string,
-  "holes": [{"x": number, "y": number, "type": "via|through-hole|testpoint", "label": string, "confidence": 0-1}],
-  "pads": [{"x": number, "y": number, "w": number, "h": number, "label": string, "confidence": 0-1}],
-  "traces": [{"points": [{"x": number, "y": number}], "width": number, "label": string, "confidence": 0-1}],
-  "silkscreen": [{"text": string, "x": number, "y": number, "angle": number, "confidence": 0-1}],
-  "outline": [{"x": number, "y": number}],
-  "notes": [string]
-}
-If a PCB is visible, return approximate recommendations even if confidence is low. Do not return empty geometry just because exact placement is hard. Use confidence to express uncertainty. Return at most 24 holes, 24 pads, 20 traces, and 16 silkscreen items, prioritizing the clearest geometry. Only return empty arrays if the image is not visible or not a PCB. Selected side: ${side}.`;
-      const emptySchema = '{"image_visible":false,"reason":"image was not visible to the model","holes":[],"pads":[],"traces":[],"silkscreen":[],"outline":[],"notes":["explain why no geometry was returned"]}';
+      if (analyzeBtn) analyzeBtn.textContent = 'Finding candidates';
+      const candidateResult = detectImageFeatureCandidates(
+        analysisImage.canvas.getContext('2d').getImageData(0, 0, analysisImage.width, analysisImage.height),
+        analysisImage.width,
+        analysisImage.height,
+        _featureCandidateOptions(),
+      );
+      const planned = {
+        geometry: candidateResult.geometry,
+        rejected: [],
+        sourceKeys: ['pixel-candidates'],
+        usedRepair: false,
+        tiles: { completed: 1, total: 1, failed: 0 },
+        rawPreview: JSON.stringify(candidateResult.diagnostics, null, 2),
+      };
+      rawResponse = planned.rawPreview;
+      const deterministicOutline = planned.geometry.outline.map(point => ({ ...point }));
+      const calibration = candidateResult.diagnostics.calibration || {};
+      const deterministicTraces = calibration.copper ? planned.geometry.traces.map(trace => ({ ...trace, points: trace.points.map(point => ({ ...point })) })) : [];
+      const deterministicSilkscreen = calibration.silkscreen ? planned.geometry.silkscreen.map(item => ({ ...item })) : [];
+      const samPlan = buildSam2Prompts({
+        ...planned.geometry,
+        outline: [],
+        traces: calibration.copper ? [] : planned.geometry.traces,
+        silkscreen: calibration.silkscreen ? [] : planned.geometry.silkscreen,
+      }, { maxPrompts: 768 });
 
-      rawResponse = await _callAiChat({
-        model: document.getElementById('ai-model')?.value,
-        stage: 'analysis',
-        jsonMode: true,
-        messages: [
-          { role: 'system', content: 'You are a PCB image-to-geometry analyzer. Return only a JSON object. Do not include markdown, commentary, or code fences.' },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: `${prompt}\nIf there are no confident recommendations, return exactly this shape with notes as needed: ${emptySchema}` },
-              { type: 'image_url', image_url: { url: analysisImage.dataUrl } },
-            ],
-          },
-        ],
-      });
-
-      const parseResult = await _parseOrRepairAiJson(rawResponse, prompt);
-      const canonical = canonicalizeAnalysisGeometry(parseResult.value, analysisImage);
-      aiRecommendations = _normalizeAiRecommendations(canonical.geometry, imgObj);
       lastAnalysisReport = {
         ...lastAnalysisReport,
-        status: canonical.diagnostics.acceptedTotal ? 'recommendations' : 'fallback',
+        status: samPlan.prompts.length ? 'segmenting' : 'processing',
+        modelPath: calibration.copper || calibration.silkscreen ? 'Calibrated pixel masks + SAM 2 refinement' : 'Full-image candidates + SAM 2 masks',
+        segmentation: { prompts: samPlan.prompts.length, masks: 0, batches: Math.ceil(samPlan.prompts.length / 96) },
+      };
+      _renderAnalysisDetails();
+      let segmented = {
+        geometry: { holes: [], pads: [], traces: [], silkscreen: [], outline: [], notes: [] },
+        diagnostics: { prompts: 0, masks: 0, rejected: [] },
+      };
+      if (samPlan.prompts.length) {
+        showToast(`Tracing ${samPlan.prompts.length} ambiguous region${samPlan.prompts.length === 1 ? '' : 's'}...`, 'info', 3000);
+        const samResponse = await _callSam2Batched(analysisImage.dataUrl, samPlan.prompts, progress => {
+          lastAnalysisReport = {
+            ...lastAnalysisReport,
+            segmentation: { ...lastAnalysisReport.segmentation, ...progress },
+          };
+          _renderAnalysisDetails();
+          if (analyzeBtn) analyzeBtn.textContent = `Tracing ${progress.completed}/${progress.batches}`;
+        });
+        segmented = sam2MasksToGeometry(samResponse, samPlan.seeds, analysisImage);
+      }
+      segmented.geometry.outline = deterministicOutline;
+      segmented.geometry.traces.push(...deterministicTraces);
+      segmented.geometry.silkscreen.push(...deterministicSilkscreen);
+      const refinedPayload = {
+        image_visible: planned.geometry.imageVisible,
+        reason: planned.geometry.reason,
+        ...segmented.geometry,
+        notes: [...(planned.geometry.notes || []), ...(segmented.geometry.notes || [])],
+      };
+      const canonical = canonicalizeAnalysisGeometry(refinedPayload, analysisImage);
+      const brightDrills = canonical.geometry.holes.filter(hole => /^drill\s/i.test(hole.label || ''));
+      const deduplicated = mergeAnalysisGeometry([{
+        ...canonical.geometry,
+        holes: canonical.geometry.holes.filter(hole => !/^drill\s/i.test(hole.label || '')),
+      }], { holeDistance: 0.005, padDistance: 0.006, traceDistance: 0.004, silkDistance: 0.005 });
+      deduplicated.holes = [...brightDrills, ...deduplicated.holes];
+      const finalCanonical = canonicalizeAnalysisGeometry({ image_visible: canonical.geometry.imageVisible, ...deduplicated }, analysisImage);
+      aiRecommendations = _normalizeAiRecommendations(finalCanonical.geometry, imgObj);
+      lastAnalysisReport = {
+        ...lastAnalysisReport,
+        status: finalCanonical.diagnostics.acceptedTotal ? 'recommendations' : 'fallback',
         completedAt: new Date().toISOString(),
-        accepted: canonical.diagnostics.accepted,
-        rejected: canonical.diagnostics.rejected,
-        sourceKeys: canonical.diagnostics.sourceKeys,
-        imageVisible: canonical.geometry.imageVisible,
-        reason: canonical.geometry.reason,
-        notes: canonical.geometry.notes,
-        modelPath: parseResult.usedRepair ? 'Image analysis + summary conversion' : 'Image analysis JSON',
-        rawPreview: _analysisResponsePreview(rawResponse, parseResult.repairedText),
+        accepted: finalCanonical.diagnostics.accepted,
+        rejected: [...planned.rejected, ...segmented.diagnostics.rejected, ...canonical.diagnostics.rejected, ...finalCanonical.diagnostics.rejected],
+        sourceKeys: planned.sourceKeys,
+        imageVisible: finalCanonical.geometry.imageVisible,
+        reason: finalCanonical.geometry.reason,
+        notes: finalCanonical.geometry.notes,
+        modelPath: lastAnalysisReport.modelPath,
+        segmentation: {
+          prompts: segmented.diagnostics.prompts,
+          masks: segmented.diagnostics.masks,
+          batches: Math.ceil(samPlan.prompts.length / 96),
+        },
+        tiles: planned.tiles,
+        rawPreview: planned.rawPreview,
       };
       _drawAiRecommendationOverlays(aiRecommendations);
       _renderSuggestionList();
       _renderAnalysisDetails();
       const total = _countAiRecommendations(aiRecommendations);
       if (!total) {
-        showToast('Image analysis returned no geometry; trying pixel detector fallback...', 'warning');
+        showToast('Analysis returned no usable geometry; trying marker-based fallback...', 'warning');
         aiRecommendations = null;
         _clearAiRecommendationOverlays();
         _runTraceDetection({ preserveReport: true });
@@ -670,10 +716,10 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
         rawPreview: _analysisResponsePreview(rawResponse, err.repairedText),
       };
       _renderAnalysisDetails();
-      showToast('Image model output was unusable; running pixel fallback...', 'warning');
+      showToast('Board analysis was unusable; running pixel fallback...', 'warning');
       _runTraceDetection({ preserveReport: true });
     } finally {
-      if (analyzeBtn) { analyzeBtn.disabled = false; analyzeBtn.textContent = '🔍 Analyze Board Image'; }
+      if (analyzeBtn) { analyzeBtn.disabled = false; analyzeBtn.textContent = 'Analyze Board Image'; }
     }
   }
 
@@ -835,20 +881,31 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     const el = document.getElementById('suggest-results');
     if (!el) return;
     if (aiRecommendations) {
-      const count = _countAiRecommendations(aiRecommendations);
+      const entries = _aiRecommendationEntries(aiRecommendations);
+      const count = entries.length;
       if (!count && !(aiRecommendations.notes || []).length) {
         el.innerHTML = '<p style="color:#555;font-size:11px">No recommendations returned.</p>';
       } else {
-        const rows = [];
-        const add = (kind, label, conf) => rows.push(`<div style="padding:4px 0;border-bottom:1px solid #0f3460;font-size:11px"><span style="color:#89b4fa">${kind}</span> ${_esc(label)} <span style="float:right;color:#888">${conf != null ? Math.round(conf * 100) + '%' : ''}</span></div>`);
-        (aiRecommendations.holes || []).forEach(h => add(h.type || 'hole', h.label || `${Math.round(h.x)}, ${Math.round(h.y)}`, h.confidence));
-        (aiRecommendations.pads || []).forEach(p => add('pad', p.label || `${Math.round(p.x)}, ${Math.round(p.y)}`, p.confidence));
-        (aiRecommendations.traces || []).forEach(t => add('trace', t.label || `${(t.points || []).length} points`, t.confidence));
-        (aiRecommendations.silkscreen || []).forEach(s => add('silk', s.text || `${Math.round(s.x)}, ${Math.round(s.y)}`, s.confidence));
-        (aiRecommendations.notes || []).forEach(n => rows.push(`<div style="padding:4px 0;color:#aaa;font-size:11px">Note: ${_esc(n)}</div>`));
-        el.innerHTML = rows.join('');
+        const totals = ['pending', 'accepted', 'rejected'].map(decision => `${decision} ${entries.filter(entry => entry.decision === decision).length}`).join(' · ');
+        const groups = [
+          ['Holes', entries.filter(entry => entry.kind === 'hole')],
+          ['Pads', entries.filter(entry => entry.kind === 'pad')],
+          ['Traces', entries.filter(entry => entry.kind === 'trace')],
+          ['Silkscreen', entries.filter(entry => entry.kind === 'silkscreen')],
+          ['Outline', entries.filter(entry => entry.kind === 'outline')],
+        ].filter(([, items]) => items.length);
+        const rows = groups.map(([label, items], groupIndex) => `
+          <details class="rec-group" ${groupIndex === 0 ? 'open' : ''}>
+            <summary class="rec-group-title"><span>${label}</span><span>${items.length}</span></summary>
+            ${items.map(entry => _aiRecommendationRow(entry)).join('')}
+          </details>`).join('');
+        const notes = (aiRecommendations.notes || []).map(n => `<div class="rec-note">${_esc(n)}</div>`).join('');
+        el.innerHTML = `<div class="rec-summary">${_esc(totals)}</div>${rows}${notes}`;
       }
-      document.getElementById('suggest-actions').style.display = count ? 'flex' : 'none';
+      const actions = document.getElementById('suggest-actions');
+      actions.style.display = count ? 'flex' : 'none';
+      document.getElementById('btn-accept-all').disabled = !_countAiRecommendations(aiRecommendations, 'pending');
+      document.getElementById('btn-reject-all').disabled = !_countAiRecommendations(aiRecommendations, 'pending');
       return;
     }
     const sugs = getSuggestions();
@@ -882,6 +939,29 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     if (overlay && canvasInst) { canvasInst.remove(overlay); canvasInst.requestRenderAll(); }
     _renderSuggestionList();
   };
+  window._hoverAiRec = (id, active) => _styleAiRecommendationOverlay(id, active);
+  window._acceptAiRec = id => _acceptAiRecommendation(id);
+  window._rejectAiRec = id => _rejectAiRecommendation(id);
+
+  function _aiRecommendationRow(entry) {
+    const item = entry.item;
+    const confidence = item.confidence == null ? '' : `${Math.round(item.confidence * 100)}%`;
+    const label = entry.kind === 'hole' ? (item.label || item.type || 'hole')
+      : entry.kind === 'pad' ? (item.label || 'pad')
+        : entry.kind === 'trace' ? (item.label || `trace with ${(item.points || []).length} points`)
+          : entry.kind === 'silkscreen' ? (item.text || 'silkscreen') : 'board outline';
+    const detail = entry.kind === 'trace' ? `${(item.points || []).length} pts · ${Math.round(item.width || 0)} px`
+      : entry.kind === 'pad' ? `${Math.round(item.w || 0)} × ${Math.round(item.h || 0)} px`
+        : entry.kind === 'outline' ? `${(item.points || []).length} vertices`
+          : Number.isFinite(item.x) && Number.isFinite(item.y) ? `${Math.round(item.x)}, ${Math.round(item.y)}` : '';
+    const icon = entry.decision === 'accepted' ? '✓' : entry.decision === 'rejected' ? '✕' : '•';
+    return `<div class="rec-row ${entry.decision}" data-rec-id="${_esc(entry.id)}" onmouseenter="window._hoverAiRec('${entry.id}',true)" onmouseleave="window._hoverAiRec('${entry.id}',false)">
+      <span class="rec-state">${icon}</span>
+      <span class="rec-copy"><strong>${_esc(label)}</strong><small>${_esc(detail)}</small></span>
+      <span class="rec-confidence">${confidence}</span>
+      ${entry.decision === 'pending' ? `<span class="rec-actions"><button title="Accept suggestion" aria-label="Accept suggestion" onclick="window._acceptAiRec('${entry.id}')">✓</button><button title="Reject suggestion" aria-label="Reject suggestion" onclick="window._rejectAiRec('${entry.id}')">✕</button></span>` : ''}
+    </div>`;
+  }
 
   function _parseAiJson(text) {
     const raw = String(text || '').trim();
@@ -890,11 +970,18 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     candidates.push(..._findJsonObjects(raw));
     for (let i = candidates.length - 1; i >= 0; i--) {
       try {
-        return JSON.parse(candidates[i]);
+        const parsed = JSON.parse(candidates[i]);
+        if (_looksLikeBoardAnalysis(parsed)) return parsed;
       } catch { /* try the next candidate */ }
     }
     const preview = raw.replace(/\s+/g, ' ').slice(0, 220);
     throw new Error(`Model did not return valid JSON. First text: ${preview || 'empty response'}`);
+  }
+
+  function _looksLikeBoardAnalysis(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return ['image_visible', 'holes', 'vias', 'pads', 'traces', 'tracks', 'silkscreen', 'outline', 'board_outline', 'notes']
+      .some(key => Object.prototype.hasOwnProperty.call(value, key));
   }
 
   function _findJsonObjects(text) {
@@ -927,16 +1014,14 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     try {
       return { value: _parseAiJson(raw), usedRepair: false, repairedText: '' };
     } catch (firstErr) {
-      const repairModel = document.getElementById('ai-chat-model')?.value?.trim();
-      if (!repairModel) throw firstErr;
       showToast('Model returned text; converting to JSON...', 'warning');
       const repaired = await _callAiChat({
-        model: repairModel,
         stage: 'json repair',
         jsonMode: true,
+        maxTokens: 8192,
         messages: [
-          { role: 'system', content: '/no_think\nConvert PCB analysis text into the requested JSON schema. Return only valid JSON. No markdown or reasoning.' },
-          { role: 'user', content: `/no_think\n${schemaPrompt}\n\nExtract only geometry supported by this source model response:\n${String(raw || '').slice(0, 12000)}` },
+          { role: 'system', content: '/no_think\nConvert PCB analysis text into valid JSON. Return one JSON object only, with no markdown or reasoning. Preserve every distinct visible feature from the source and do not summarize or sample the arrays.' },
+          { role: 'user', content: `/no_think\n${schemaPrompt}\n\nExtract all geometry supported by this source model response:\n${String(raw || '').slice(0, 28000)}` },
         ],
       });
       try {
@@ -946,6 +1031,92 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
         throw repairErr;
       }
     }
+  }
+
+  async function _planFullBoardGeometry(analysisImage, side, onProgress) {
+    const overviewTile = {
+      id: 'overview', x: 0, y: 0,
+      width: analysisImage.width, height: analysisImage.height,
+      imageWidth: analysisImage.width, imageHeight: analysisImage.height,
+    };
+    const tiles = createAnalysisTiles(analysisImage.width, analysisImage.height, { tileSize: 1280, overlap: 192 });
+    const work = [
+      { tile: overviewTile, dataUrl: analysisImage.dataUrl, overview: true },
+      ...tiles.map(tile => ({ tile, dataUrl: _analysisTileDataUrl(analysisImage.canvas, tile), overview: false })),
+    ];
+    const geometries = [];
+    const rejected = [];
+    const sourceKeys = new Set();
+    const previews = [];
+    let usedRepair = false;
+
+    for (let index = 0; index < work.length; index++) {
+      const item = work[index];
+      onProgress?.({ completed: index, total: work.length, current: item.tile.id, failed: rejected.length });
+      const prompt = _analysisTilePrompt(item.tile, side, item.overview);
+      try {
+        const raw = await _callAiChat({
+          stage: 'analysis',
+          jsonMode: true,
+          maxTokens: item.overview ? 2048 : 8192,
+          messages: [
+            { role: 'system', content: '/no_think\nYou locate visible PCB geometry. Return only one JSON object with no markdown, reasoning, or commentary.' },
+            { role: 'user', content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: item.dataUrl } },
+            ] },
+          ],
+        });
+        const parsed = await _parseOrRepairAiJson(raw, prompt);
+        const canonical = canonicalizeAnalysisGeometry(parsed.value, { width: item.tile.width, height: item.tile.height });
+        Object.keys(parsed.value || {}).forEach(key => sourceKeys.add(key));
+        rejected.push(...canonical.diagnostics.rejected.map(entry => ({ ...entry, tile: item.tile.id })));
+        geometries.push(mapTileGeometryToImage(canonical.geometry, item.tile));
+        usedRepair ||= parsed.usedRepair;
+        previews.push(`${item.tile.id}:\n${_analysisResponsePreview(raw, parsed.repairedText).slice(0, 1400)}`);
+      } catch (error) {
+        rejected.push({ tile: item.tile.id, reason: error.message });
+        previews.push(`${item.tile.id}: ERROR ${error.message}`);
+      }
+      onProgress?.({ completed: index + 1, total: work.length, current: item.tile.id, failed: rejected.length });
+    }
+    if (!geometries.length) throw new Error('No analysis tile returned usable geometry');
+    return {
+      geometry: mergeAnalysisGeometry(geometries),
+      rejected,
+      sourceKeys: [...sourceKeys].sort(),
+      usedRepair,
+      tiles: { completed: work.length, total: work.length, failed: rejected.filter(entry => entry.tile && !entry.kind).length },
+      rawPreview: previews.join('\n\n').slice(0, 10000),
+    };
+  }
+
+  function _analysisTilePrompt(tile, side, overview) {
+    const schema = '{"image_visible":true,"reason":"","holes":[],"pads":[],"traces":[],"silkscreen":[],"outline":[],"notes":[]}';
+    if (overview) return `/no_think
+This is a complete ${side} PCB image overview. Locate only the board boundary as an ordered outline polygon normalized from 0 to 1. Do not enumerate holes, pads, traces, or text in this overview pass. Return schema ${schema}.`;
+    return `/no_think
+This is tile ${tile.id} of a ${side} PCB image. Exhaustively list every clearly visible feature in this tile; do not return a sample or stop after a small number.
+All coordinates and sizes must be normalized from 0 to 1 relative to this tile.
+- holes: every distinct drilled opening. Use through-hole for component pins or large plated holes, via for small plated interconnects, and testpoint only when visually supported.
+- pads: every distinct copper pad without a drilled opening. Do not duplicate through-hole annular rings as pads.
+- traces: every visible copper centerline. Split branched copper into paths between endpoints, bends, and junctions. Include a point at every bend and give normalized width.
+- silkscreen: every readable text/reference/value with its visual center and angle. Do not treat copper or solder mask as silkscreen.
+- outline: always [] in tile passes.
+Do not infer hidden connections. Features cut by a tile edge are valid and will be deduplicated later. Confidence must reflect visible evidence.
+Return only this JSON shape: ${schema}`;
+  }
+
+  function _analysisTileDataUrl(sourceCanvas, tile) {
+    const canvas = document.createElement('canvas');
+    canvas.width = tile.width;
+    canvas.height = tile.height;
+    canvas.getContext('2d').drawImage(
+      sourceCanvas,
+      tile.x, tile.y, tile.width, tile.height,
+      0, 0, tile.width, tile.height,
+    );
+    return canvas.toDataURL('image/png');
   }
 
   function _analysisResponsePreview(imageText, repairedText = '') {
@@ -963,17 +1134,20 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     const widthToCanvas = value => Math.max(1, _num(value, 0) * imgW * Math.abs(imgObj.scaleX || 1));
     const heightToCanvas = value => Math.max(1, _num(value, 0) * imgH * Math.abs(imgObj.scaleY || 1));
     return {
-      holes: (raw.holes || []).map((h, i) => ({ ...h, ...toCanvas(h), id: `ai_h_${i}`, confidence: _num(h.confidence, 0.5) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
-      pads: (raw.pads || []).map((p, i) => ({ ...p, ...toCanvas(p), id: `ai_p_${i}`, confidence: _num(p.confidence, 0.5), w: widthToCanvas(p.w), h: heightToCanvas(p.h) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      holes: (raw.holes || []).map((h, i) => ({ ...h, ...toCanvas(h), id: `ai_h_${i}`, kind: 'hole', decision: 'pending', confidence: _num(h.confidence, 0.5) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      pads: (raw.pads || []).map((p, i) => ({ ...p, ...toCanvas(p), id: `ai_p_${i}`, kind: 'pad', decision: 'pending', confidence: _num(p.confidence, 0.5), w: widthToCanvas(p.w), h: heightToCanvas(p.h) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
       traces: (raw.traces || []).map((t, i) => ({
         ...t,
         id: `ai_t_${i}`,
+        kind: 'trace',
+        decision: 'pending',
         confidence: _num(t.confidence, 0.5),
         width: widthToCanvas(t.width),
         points: (t.points || []).map(p => toCanvas(p)).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
       })).filter(t => t.points.length >= 2),
-      silkscreen: (raw.silkscreen || []).map((s, i) => ({ ...s, ...toCanvas(s), id: `ai_s_${i}`, confidence: _num(s.confidence, 0.5), angle: _num(s.angle, 0), text: String(s.text || '').slice(0, 32) })).filter(s => s.text && Number.isFinite(s.x) && Number.isFinite(s.y)),
+      silkscreen: (raw.silkscreen || []).map((s, i) => ({ ...s, ...toCanvas(s), id: `ai_s_${i}`, kind: 'silkscreen', decision: 'pending', confidence: _num(s.confidence, 0.5), angle: _num(s.angle, 0), text: String(s.text || '').slice(0, 64), w: widthToCanvas(s.w), h: heightToCanvas(s.h) })).filter(s => s.text && Number.isFinite(s.x) && Number.isFinite(s.y)),
       outline: (raw.outline || []).map(p => toCanvas(p)).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+      outlineDecision: 'pending',
       notes: [
         raw.image_visible === false ? 'Model reported image_visible=false' : '',
         raw.reason ? `Reason: ${raw.reason}` : '',
@@ -1011,21 +1185,56 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     _clearAiRecommendationOverlays();
     (rec.holes || []).forEach(h => {
       const c = new fabric.Circle({ left: h.x, top: h.y, radius: h.type === 'via' ? 5 : 8, fill: 'rgba(255,170,0,0.3)', stroke: '#ffaa00', strokeWidth: 2, originX: 'center', originY: 'center', selectable: false, evented: false });
-      c._isAiRecommendation = true; aiRecommendationOverlays.push(c); canvasInst.add(c);
+      _registerAiRecommendationOverlay(canvasInst, c, h, '#ffaa00');
     });
     (rec.pads || []).forEach(p => {
       const r = new fabric.Rect({ left: p.x, top: p.y, width: p.w, height: p.h, fill: 'rgba(0,204,170,0.25)', stroke: '#00ccaa', strokeWidth: 2, originX: 'center', originY: 'center', selectable: false, evented: false });
-      r._isAiRecommendation = true; aiRecommendationOverlays.push(r); canvasInst.add(r);
+      _registerAiRecommendationOverlay(canvasInst, r, p, '#00ccaa');
     });
     (rec.traces || []).forEach(t => {
       const pl = new fabric.Polyline(t.points, { fill: null, stroke: '#cc44cc', strokeWidth: Math.max(2, t.width), strokeDashArray: [6, 4], selectable: false, evented: false, opacity: 0.8 });
-      pl._isAiRecommendation = true; aiRecommendationOverlays.push(pl); canvasInst.add(pl);
+      _registerAiRecommendationOverlay(canvasInst, pl, t, '#cc44cc');
     });
     (rec.silkscreen || []).forEach(s => {
-      const txt = new fabric.Text(s.text, { left: s.x, top: s.y, angle: s.angle, fontSize: 14, fill: '#fff', backgroundColor: 'rgba(68,136,255,0.35)', originX: 'center', originY: 'center', selectable: false, evented: false });
-      txt._isAiRecommendation = true; aiRecommendationOverlays.push(txt); canvasInst.add(txt);
+      const overlay = s.w > 2 && s.h > 2
+        ? new fabric.Rect({ left: s.x, top: s.y, width: s.w, height: s.h, angle: s.angle, fill: 'rgba(68,136,255,0.18)', stroke: '#4488ff', strokeWidth: 2, originX: 'center', originY: 'center', selectable: false, evented: false })
+        : new fabric.Text(s.text, { left: s.x, top: s.y, angle: s.angle, fontSize: 14, fill: '#fff', backgroundColor: 'rgba(68,136,255,0.35)', originX: 'center', originY: 'center', selectable: false, evented: false });
+      _registerAiRecommendationOverlay(canvasInst, overlay, s, '#4488ff');
     });
+    if ((rec.outline || []).length >= 3) {
+      const outline = { id: 'ai_o_0', kind: 'outline', decision: rec.outlineDecision || 'pending' };
+      const polygon = new fabric.Polygon(rec.outline, { fill: 'rgba(255,255,255,0.03)', stroke: '#ffffff', strokeWidth: 2, strokeDashArray: [8, 4], selectable: false, evented: false });
+      _registerAiRecommendationOverlay(canvasInst, polygon, outline, '#ffffff');
+    }
     canvasInst.requestRenderAll();
+  }
+
+  function _registerAiRecommendationOverlay(canvasInst, overlay, item, color) {
+    overlay._isAiRecommendation = true;
+    overlay._recommendationId = item.id;
+    overlay._recommendationColor = color;
+    overlay._recommendationStrokeWidth = overlay.strokeWidth || 2;
+    aiRecommendationOverlays.push(overlay);
+    aiRecommendationOverlayById.set(item.id, overlay);
+    canvasInst.add(overlay);
+    _styleAiRecommendationOverlay(item.id, false);
+  }
+
+  function _styleAiRecommendationOverlay(id, highlighted) {
+    const overlay = aiRecommendationOverlayById.get(id);
+    const entry = _findAiRecommendation(id);
+    if (!overlay || !entry) return;
+    const decision = entry.decision;
+    const color = decision === 'accepted' ? '#44dd77' : decision === 'rejected' ? '#777777' : overlay._recommendationColor;
+    overlay.set({
+      stroke: highlighted ? '#ffff66' : color,
+      strokeWidth: (overlay._recommendationStrokeWidth || 2) + (highlighted ? 3 : 0),
+      strokeDashArray: decision === 'accepted' ? null : decision === 'rejected' ? [2, 6] : overlay.type === 'polyline' || overlay.type === 'polygon' ? [6, 4] : null,
+      opacity: highlighted ? 1 : decision === 'rejected' ? 0.03 : decision === 'accepted' ? 0.78 : 0.12,
+      shadow: highlighted ? new fabric.Shadow({ color: 'rgba(255,255,102,0.9)', blur: 14 }) : null,
+    });
+    if (highlighted) overlay.bringToFront();
+    getCanvasInstance()?.requestRenderAll();
   }
 
   function _clearAiRecommendationOverlays() {
@@ -1033,33 +1242,88 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     if (!canvasInst) return;
     aiRecommendationOverlays.forEach(o => canvasInst.remove(o));
     aiRecommendationOverlays = [];
+    aiRecommendationOverlayById.clear();
     canvasInst.getObjects().filter(o => o._isAiRecommendation).forEach(o => canvasInst.remove(o));
     canvasInst.requestRenderAll();
   }
 
   function _acceptAiRecommendations() {
     if (!aiRecommendations) return;
-    const layer = _getSelectedImageSide();
-    (aiRecommendations.holes || []).forEach(h => {
-      const markerType = h.type === 'through-hole' ? 'hole' : h.type === 'testpoint' ? 'testpoint' : 'via';
-      addMarker(board, { x: h.x, y: h.y, label: h.label || '', markerType, layer, holeSize: markerType === 'via' ? 6 : 11 });
+    const pending = _aiRecommendationEntries(aiRecommendations).filter(entry => entry.decision === 'pending');
+    pending.forEach(entry => {
+      _materializeAiRecommendation(entry);
+      _setAiRecommendationDecision(entry.id, 'accepted');
     });
-    (aiRecommendations.pads || []).forEach(p => addSMDPad(board, { x: p.x, y: p.y, label: p.label || '', layer, padWidth: p.w, padHeight: p.h }));
-    (aiRecommendations.traces || []).forEach(t => addTrace(board, { points: t.points, layer, width: Math.max(1, t.width || 3) }));
-    board.silkscreen = board.silkscreen || [];
-    (aiRecommendations.silkscreen || []).forEach(s => board.silkscreen.push({ id: 'o' + (board.idCounter++), t: 'silkscreen', text: s.text, x: s.x, y: s.y, angle: s.angle || 0, layer, size: 14 }));
-    if ((aiRecommendations.outline || []).length >= 3 && (!board.outline || board.outline.length < 3)) board.outline = aiRecommendations.outline;
-    aiRecommendations = null;
-    _clearAiRecommendationOverlays();
     rebuildCanvas(board);
+    _drawAiRecommendationOverlays(aiRecommendations);
     _afterMutation();
     _renderSuggestionList();
-    showToast('Recommendations accepted', 'success');
+    showToast(`${pending.length} recommendation${pending.length === 1 ? '' : 's'} accepted`, 'success');
   }
 
-  function _countAiRecommendations(rec) {
-    if (!rec) return 0;
-    return (rec.holes || []).length + (rec.pads || []).length + (rec.traces || []).length + (rec.silkscreen || []).length + ((rec.outline || []).length >= 3 ? 1 : 0);
+  function _acceptAiRecommendation(id) {
+    const entry = _findAiRecommendation(id);
+    if (!entry || entry.decision !== 'pending') return;
+    _materializeAiRecommendation(entry);
+    _setAiRecommendationDecision(id, 'accepted');
+    rebuildCanvas(board);
+    _drawAiRecommendationOverlays(aiRecommendations);
+    _afterMutation();
+    _renderSuggestionList();
+  }
+
+  function _rejectAiRecommendation(id) {
+    const entry = _findAiRecommendation(id);
+    if (!entry || entry.decision !== 'pending') return;
+    _setAiRecommendationDecision(id, 'rejected');
+    _styleAiRecommendationOverlay(id, false);
+    _renderSuggestionList();
+  }
+
+  function _materializeAiRecommendation(entry) {
+    const layer = _getSelectedImageSide();
+    const item = entry.item;
+    if (entry.kind === 'hole') {
+      const markerType = item.type === 'through-hole' ? 'hole' : item.type === 'testpoint' ? 'testpoint' : 'via';
+      addMarker(board, { x: item.x, y: item.y, label: item.label || '', markerType, layer, holeSize: markerType === 'via' ? 6 : 11 });
+    } else if (entry.kind === 'pad') {
+      addSMDPad(board, { x: item.x, y: item.y, label: item.label || '', layer, padWidth: item.w, padHeight: item.h });
+    } else if (entry.kind === 'trace') {
+      addTrace(board, { points: item.points, layer, width: Math.max(1, item.width || 3) });
+    } else if (entry.kind === 'silkscreen') {
+      board.silkscreen = board.silkscreen || [];
+      board.silkscreen.push({ id: 'o' + (board.idCounter++), t: 'silkscreen', shape: item.w > 2 && item.h > 2 ? 'region' : 'text', text: item.w > 2 && item.h > 2 ? '' : item.text, label: item.text, x: item.x, y: item.y, w: item.w, h: item.h, angle: item.angle || 0, layer, size: 14 });
+    } else if (entry.kind === 'outline') {
+      board.outline = aiRecommendations.outline.map(point => ({ ...point }));
+    }
+  }
+
+  function _aiRecommendationEntries(rec) {
+    if (!rec) return [];
+    const entries = [];
+    (rec.holes || []).forEach(item => entries.push({ id: item.id, kind: 'hole', item, decision: item.decision || 'pending' }));
+    (rec.pads || []).forEach(item => entries.push({ id: item.id, kind: 'pad', item, decision: item.decision || 'pending' }));
+    (rec.traces || []).forEach(item => entries.push({ id: item.id, kind: 'trace', item, decision: item.decision || 'pending' }));
+    (rec.silkscreen || []).forEach(item => entries.push({ id: item.id, kind: 'silkscreen', item, decision: item.decision || 'pending' }));
+    if ((rec.outline || []).length >= 3) entries.push({ id: 'ai_o_0', kind: 'outline', item: { id: 'ai_o_0', points: rec.outline }, decision: rec.outlineDecision || 'pending' });
+    return entries;
+  }
+
+  function _findAiRecommendation(id) {
+    return _aiRecommendationEntries(aiRecommendations).find(entry => entry.id === id) || null;
+  }
+
+  function _setAiRecommendationDecision(id, decision) {
+    if (id === 'ai_o_0') aiRecommendations.outlineDecision = decision;
+    else {
+      const entry = _findAiRecommendation(id);
+      if (entry) entry.item.decision = decision;
+    }
+  }
+
+  function _countAiRecommendations(rec, decision = null) {
+    const entries = _aiRecommendationEntries(rec);
+    return decision ? entries.filter(entry => entry.decision === decision).length : entries.length;
   }
 
   function _renderAnalysisDetails() {
@@ -1085,11 +1349,13 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
       ['Side', report.side || 'unknown'],
       ['Image', imageText],
       ['Model path', report.modelPath || 'Image analysis'],
-      ['Accepted', acceptedText],
+      ['Detected', acceptedText],
+      ['Image scan', report.tiles ? `${report.tiles.completed || 0}/${report.tiles.total || 0} views${report.tiles.failed ? `, ${report.tiles.failed} failed` : ''}` : 'not run'],
+      ['Segmentation', report.segmentation ? `${report.segmentation.masks || 0}/${report.segmentation.prompts || 0} masks in ${report.segmentation.batches || 1} batch(es)` : 'not run'],
       ['Pixel fallback', report.pixel ? `${report.pixel.suggestions} suggestion(s), ${report.pixel.markerCount} marker(s), threshold ${report.pixel.threshold}` : 'not run'],
     ];
     const rejectionText = (report.rejected || []).slice(0, 12)
-      .map(item => `${_esc(item.kind)}[${_esc(item.index)}]: ${_esc(item.reason)}`)
+      .map(item => `${item.tile ? _esc(item.tile) : `${_esc(item.kind || 'geometry')}[${_esc(item.index ?? '?')}]`}: ${_esc(item.reason)}`)
       .join('<br>');
     const notes = [report.reason, ...(report.notes || [])].filter(Boolean).map(_esc).join('<br>');
     content.innerHTML = `
@@ -1104,6 +1370,8 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
   function _analysisStatusLabel(status) {
     return ({
       running: 'Analyzing image',
+      planning: 'Scanning full-resolution tiles',
+      segmenting: 'Tracing visible regions',
       recommendations: 'Geometry recommendations ready',
       fallback: 'No accepted geometry; running pixel fallback',
       'pixel-analysis': 'Running pixel analysis',
@@ -1174,7 +1442,6 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
       return;
     }
 
-    _saveAiSettings();
     _appendAiMessage('user', prompt);
     if (promptEl) promptEl.value = '';
     if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = 'Analyzing...'; }
@@ -1238,7 +1505,7 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     }
   }
 
-  async function _callAiChat({ model, messages, stage, jsonMode = false }) {
+  async function _callAiChat({ model, messages, stage, jsonMode = false, maxTokens = null }) {
     const controller = new AbortController();
     const timeoutMs = stage === 'vision' || stage === 'analysis' ? 190000 : 120000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -1247,15 +1514,14 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          baseUrl: document.getElementById('ai-base-url')?.value,
-        apiKey: document.getElementById('ai-key')?.value,
-        model,
-        messages,
-        temperature: jsonMode ? 0.1 : 0.2,
-        max_tokens: jsonMode ? 2048 : 1400,
-        response_format: jsonMode ? { type: 'json_object' } : null,
-        chat_template_kwargs: jsonMode ? { enable_thinking: false } : null,
-      }),
+          model,
+          messages,
+          purpose: stage === 'json repair' ? 'repair' : stage === 'chat' ? 'chat' : 'vision',
+          temperature: jsonMode ? 0.1 : 0.2,
+          max_tokens: maxTokens || (jsonMode ? 4096 : 1400),
+          response_format: jsonMode ? { type: 'json_object' } : null,
+          chat_template_kwargs: jsonMode ? { enable_thinking: false } : null,
+        }),
         signal: controller.signal,
       });
       const json = await res.json().catch(() => ({}));
@@ -1267,6 +1533,43 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function _callSam2(image, prompts) {
+    const controller = new AbortController();
+    const timeoutMs = 130000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch('/api/sam2/segment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image, prompts }),
+        signal: controller.signal,
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error?.message || data.error || `HTTP ${response.status}`);
+      return data;
+    } catch (error) {
+      if (error.name === 'AbortError') throw new Error(`Board segmentation timed out after ${Math.round(timeoutMs / 1000)} seconds`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function _callSam2Batched(image, prompts, onProgress, batchSize = 96) {
+    const batches = [];
+    for (let index = 0; index < prompts.length; index += batchSize) batches.push(prompts.slice(index, index + batchSize));
+    const masks = [];
+    const timing = [];
+    for (let index = 0; index < batches.length; index++) {
+      onProgress?.({ completed: index, batches: batches.length, prompts: prompts.length, masks: masks.length });
+      const response = await _callSam2(image, batches[index]);
+      masks.push(...(response.masks || response.results || response.segments || []));
+      if (response.timing) timing.push(response.timing);
+      onProgress?.({ completed: index + 1, batches: batches.length, prompts: prompts.length, masks: masks.length });
+    }
+    return { masks, timing };
   }
 
   function _extractAiResponseText(response) {
@@ -1318,46 +1621,33 @@ If a PCB is visible, return approximate recommendations even if confidence is lo
     }).filter(Boolean).join('\n').trim();
   }
 
-  async function _validateAiConnection() {
+  async function _validateAiConnection({ silent = false } = {}) {
     const btn = document.getElementById('btn-ai-validate');
-    _saveAiSettings();
-    _setAiValidated(false, 'Validating endpoint...', 'warn');
-    if (btn) { btn.disabled = true; btn.textContent = 'Validating...'; }
+    _setAiValidated(false, 'Checking analysis engine...', 'warn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
     try {
-      const visionModel = document.getElementById('ai-model')?.value?.trim();
-      const chatModelEl = document.getElementById('ai-chat-model');
-      let chatModel = chatModelEl?.value?.trim();
-      const vision = await _validateOneAiModel(visionModel, 'Image analysis model');
-      if (!chatModel) {
-        const suggested = (vision.models || []).find(candidate => {
-          const id = candidate.id || candidate.name;
-          const caps = (candidate.capabilities || []).map(value => String(value).toLowerCase());
-          return id && id !== visionModel
-            && caps.some(cap => /completion|chat|text/.test(cap))
-            && !caps.some(cap => /vision|image|multimodal/.test(cap));
-        });
-        chatModel = suggested?.id || suggested?.name || '';
-        if (chatModel && chatModelEl) {
-          chatModelEl.value = chatModel;
-          _saveAiSettings();
-        }
+      const response = await fetch('/api/analysis/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const status = await response.json().catch(() => ({}));
+      if (!response.ok || !status.ok) {
+        const reason = status.error || status.model?.error || status.segmentation?.error || `HTTP ${response.status}`;
+        throw new Error(reason);
       }
-      const chat = chatModel && chatModel !== visionModel ? await _validateOneAiModel(chatModel, 'Chat model') : null;
-
-      aiValidation = { ok: true, vision, chat };
-      const visionCaps = (vision.capabilities || []).length ? vision.capabilities.join(', ') : 'none advertised';
-      const chatText = chat ? ` Chat model validated (${(chat.capabilities || []).join(', ') || 'none advertised'}).` : '';
-      const msg = vision.hasVision
-        ? `Image analysis model validated. Capabilities: ${visionCaps}.${chatText}`
-        : `Image analysis model found, but it does not advertise image capability. Capabilities: ${visionCaps}.${chatText}`;
-      _setAiValidated(true, msg, vision.hasVision ? 'ok' : 'warn');
-      showToast(vision.hasVision ? 'Analysis settings validated' : 'Image capability not advertised', vision.hasVision ? 'success' : 'warning');
+      aiValidation = status;
+      const engine = [status.segmentation?.model, status.segmentation?.device].filter(Boolean).join(' on ');
+      _setAiValidated(true, `Analysis engine ready${engine ? `: ${engine}` : ''}.`, 'ok');
+      if (!silent) showToast('Analysis engine ready', 'success');
+      return true;
     } catch (err) {
       aiValidation = null;
       _setAiValidated(false, err.message, 'err');
-      showToast('AI validation failed', 'error');
+      if (!silent) showToast('Analysis engine unavailable', 'error');
+      return false;
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'Validate Connection'; }
+      if (btn) { btn.disabled = false; btn.textContent = 'Check Again'; }
     }
   }
 
@@ -2127,10 +2417,133 @@ function _getSelectedImageSide() {
   return document.getElementById('ai-side')?.value || 'top';
 }
 
+function _showAnalysisSide(side) {
+  const selected = side === 'bottom' ? 'bottom' : 'top';
+  const layerSelect = document.getElementById('layer-select');
+  if (layerSelect) layerSelect.value = selected;
+  if (canvasReady) setLayer(selected);
+}
+
 function _getBoardImageObject(side = _getSelectedImageSide()) {
   const canvasInst = getCanvasInstance();
   if (!canvasInst) return null;
   return canvasInst.getObjects().find(o => o.type === 'image' && o.pcb?.t === 'img' && o.pcb.side === side) || null;
+}
+
+function _featureCalibrationDefaults() {
+  return {
+    copperColor: '#8b075f', copperAuto: true,
+    silkscreenColor: '#ffffff', silkscreenAuto: true,
+    substrateColor: '#1a001f', substrateAuto: true,
+    colorTolerance: 30,
+  };
+}
+
+function _readFeatureCalibration() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FEATURE_CALIBRATION_KEY) || '{}');
+    return { ..._featureCalibrationDefaults(), ...saved };
+  } catch {
+    return _featureCalibrationDefaults();
+  }
+}
+
+function _loadFeatureCalibrationUi() {
+  const settings = _readFeatureCalibration();
+  for (const kind of ['copper', 'silkscreen', 'substrate']) {
+    const color = document.getElementById(`feature-${kind}-color`);
+    const auto = document.getElementById(`feature-${kind}-auto`);
+    if (color) color.value = settings[`${kind}Color`];
+    if (auto) auto.checked = settings[`${kind}Auto`];
+    if (color) color.disabled = !!auto?.checked;
+  }
+  const tolerance = document.getElementById('feature-color-tolerance');
+  if (tolerance) tolerance.value = settings.colorTolerance;
+  const output = document.getElementById('feature-color-tolerance-value');
+  if (output) output.textContent = settings.colorTolerance;
+}
+
+function _saveFeatureCalibrationUi() {
+  const settings = _featureCalibrationDefaults();
+  for (const kind of ['copper', 'silkscreen', 'substrate']) {
+    const color = document.getElementById(`feature-${kind}-color`);
+    const auto = document.getElementById(`feature-${kind}-auto`);
+    settings[`${kind}Color`] = color?.value || settings[`${kind}Color`];
+    settings[`${kind}Auto`] = auto?.checked !== false;
+    if (color) color.disabled = settings[`${kind}Auto`];
+  }
+  settings.colorTolerance = Math.max(6, Math.min(80, Number(document.getElementById('feature-color-tolerance')?.value) || 30));
+  localStorage.setItem(FEATURE_CALIBRATION_KEY, JSON.stringify(settings));
+  const output = document.getElementById('feature-color-tolerance-value');
+  if (output) output.textContent = settings.colorTolerance;
+}
+
+function _featureCandidateOptions() {
+  const settings = _readFeatureCalibration();
+  return {
+    copperColor: settings.copperAuto ? null : settings.copperColor,
+    silkscreenColor: settings.silkscreenAuto ? null : settings.silkscreenColor,
+    substrateColor: settings.substrateAuto ? null : settings.substrateColor,
+    colorTolerance: settings.colorTolerance,
+  };
+}
+
+function _beginFeatureColorSample(kind) {
+  if (!canvasReady) {
+    showToast('Load a board image before sampling a color', 'warning');
+    return;
+  }
+  const canvasInst = getCanvasInstance();
+  const imgObj = _getBoardImageObject();
+  const imgEl = imgObj?.getElement?.();
+  if (!canvasInst || !imgObj || !imgEl) {
+    showToast(`No ${_getSelectedImageSide()} image is loaded`, 'warning');
+    return;
+  }
+  setTool('select');
+  const priorCursor = canvasInst.defaultCursor;
+  canvasInst.defaultCursor = 'crosshair';
+  showToast(`Click the ${kind === 'substrate' ? 'board' : kind} color in the image`, 'info');
+  canvasInst.once('mouse:down', event => {
+    canvasInst.defaultCursor = priorCursor;
+    const pointer = canvasInst.getPointer(event.e);
+    const inverse = fabric.util.invertTransform(imgObj.calcTransformMatrix());
+    const local = fabric.util.transformPoint(new fabric.Point(pointer.x, pointer.y), inverse);
+    const width = imgEl.naturalWidth || imgEl.width;
+    const height = imgEl.naturalHeight || imgEl.height;
+    const x = Math.round(local.x + width / 2);
+    const y = Math.round(local.y + height / 2);
+    if (x < 0 || y < 0 || x >= width || y >= height) {
+      showToast('That point was outside the board image', 'warning');
+      return;
+    }
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = width;
+    sampleCanvas.height = height;
+    const context = sampleCanvas.getContext('2d', { willReadFrequently: true });
+    context.drawImage(imgEl, 0, 0, width, height);
+    const minX = Math.max(0, x - 2);
+    const minY = Math.max(0, y - 2);
+    const sampleWidth = Math.min(5, width - minX);
+    const sampleHeight = Math.min(5, height - minY);
+    const pixels = context.getImageData(minX, minY, sampleWidth, sampleHeight).data;
+    let r = 0, g = 0, b = 0, count = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index + 3] < 32) continue;
+      r += pixels[index]; g += pixels[index + 1]; b += pixels[index + 2]; count++;
+    }
+    if (!count) {
+      showToast('No opaque color was found at that point', 'warning');
+      return;
+    }
+    const hex = `#${[r, g, b].map(value => Math.round(value / count).toString(16).padStart(2, '0')).join('')}`;
+    const colorInput = document.getElementById(`feature-${kind}-color`);
+    const autoInput = document.getElementById(`feature-${kind}-auto`);
+    if (colorInput) colorInput.value = hex;
+    if (autoInput) autoInput.checked = false;
+    _saveFeatureCalibrationUi();
+    showToast(`${kind === 'substrate' ? 'Board' : kind[0].toUpperCase() + kind.slice(1)} color set to ${hex}`, 'success');
+  });
 }
 
 function _prepareImageForAnalysis(imgObj, maxDim = 1024) {
@@ -2164,6 +2577,7 @@ function _prepareImageForAnalysis(imgObj, maxDim = 1024) {
     ctx.restore();
     resolve({
       dataUrl: c.toDataURL('image/png'),
+      canvas: c,
       width: outW,
       height: outH,
       originalWidth: srcW,
@@ -2194,29 +2608,8 @@ function _setAiValidated(ok, message, tone = 'warn') {
   if (!ok) {
     // Keep the last successful result from being reused after settings change.
     const currentStatus = message || '';
-    if (!/Validating endpoint/i.test(currentStatus)) aiValidation = null;
+    if (!/Checking analysis engine/i.test(currentStatus)) aiValidation = null;
   }
-}
-
-function _loadAiSettings() {
-  try {
-    const raw = JSON.parse(localStorage.getItem('pcbmapper-ai-settings') || '{}');
-    if (raw.baseUrl) document.getElementById('ai-base-url').value = raw.baseUrl;
-    if (raw.model) document.getElementById('ai-model').value = raw.model;
-    if (raw.chatModel) document.getElementById('ai-chat-model').value = raw.chatModel;
-    if (raw.apiKey) document.getElementById('ai-key').value = raw.apiKey;
-  } catch { /* ignore bad local settings */ }
-}
-
-function _saveAiSettings() {
-  try {
-    localStorage.setItem('pcbmapper-ai-settings', JSON.stringify({
-      baseUrl: document.getElementById('ai-base-url')?.value || '',
-      model: document.getElementById('ai-model')?.value || '',
-      chatModel: document.getElementById('ai-chat-model')?.value || '',
-      apiKey: document.getElementById('ai-key')?.value || '',
-    }));
-  } catch { /* ignore localStorage failures */ }
 }
 
 // ─── Landing page ─────────────────────────────────────────────────────────────
@@ -2250,6 +2643,19 @@ function _download(text, filename, type = 'text/plain') {
   a.href = URL.createObjectURL(blob);
   a.download = filename;
   a.click();
+}
+
+async function _loadPersistedProjectImages(path) {
+  const projectPath = encodeURIComponent(path);
+  for (const side of ['top', 'bottom']) {
+    const url = `${API}/${projectPath}/images/${side}`;
+    try {
+      const response = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+      if (response.ok) await loadBoardImage(side, `${url}?t=${Date.now()}`);
+    } catch {
+      // A missing side is valid for single-sided projects.
+    }
+  }
 }
 
 async function _apiGet(url) {

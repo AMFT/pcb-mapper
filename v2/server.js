@@ -4,10 +4,18 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
+loadLocalEnv(path.join(__dirname, '.env.local'));
+
 const app = express();
 const PORT = 8092;
 const PROJECTS_DIR = path.join(__dirname, 'projects');
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
+const AI_BASE_URL = process.env.PCB_AI_BASE_URL || 'https://odoo-api-r730.jnissi.com/v1';
+const AI_API_KEY = process.env.PCB_AI_API_KEY || '';
+const AI_VISION_MODEL = process.env.PCB_AI_VISION_MODEL || 'qwen3-vl:8b';
+const AI_CHAT_MODEL = process.env.PCB_AI_CHAT_MODEL || 'qwen3.6-35b-a3b-q4km.gguf';
+const SAM2_BASE_URL = normalizeServiceBaseUrl(process.env.PCB_SAM2_BASE_URL || 'http://192.168.3.99:8091');
+const SAM2_BEARER = process.env.PCB_SAM2_BEARER || '';
 
 // Ensure projects directory exists
 if (!fs.existsSync(PROJECTS_DIR)) fs.mkdirSync(PROJECTS_DIR, { recursive: true });
@@ -15,6 +23,26 @@ if (!fs.existsSync(PROJECTS_DIR)) fs.mkdirSync(PROJECTS_DIR, { recursive: true }
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+function loadLocalEnv(filename) {
+  if (!fs.existsSync(filename)) return;
+  const lines = fs.readFileSync(filename, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (!match || line.trim().startsWith('#') || process.env[match[1]] != null) continue;
+    let value = match[2];
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    process.env[match[1]] = value;
+  }
+}
+
+function normalizeServiceBaseUrl(baseUrl) {
+  const url = new URL(baseUrl);
+  url.pathname = url.pathname.replace(/\/+$/, '');
+  return url.toString().replace(/\/+$/, '');
+}
 
 function normalizeOpenAIBaseUrl(baseUrl) {
   const raw = (baseUrl || '').trim() || 'http://localhost:1234/v1';
@@ -75,6 +103,24 @@ function normalizeModelsPayload(data) {
   if (Array.isArray(data?.models)) data.models.forEach(addModel);
   if (Array.isArray(data?.data)) data.data.forEach(addModel);
   return [...byId.values()];
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const text = await response.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: summarizeUpstreamError(text, response.status) };
+    }
+    return { response, data };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Multer storage — store images in projects/<name>/
@@ -198,13 +244,79 @@ app.get('/api/projects/:name/images/:side', (req, res) => {
   res.status(404).json({ error: 'Image not found' });
 });
 
+// POST /api/analysis/status - validate the complete image-analysis pipeline.
+app.post('/api/analysis/status', async (req, res) => {
+  const { baseUrl, apiKey, model } = req.body || {};
+  const effectiveBaseUrl = baseUrl || AI_BASE_URL;
+  const effectiveApiKey = apiKey || AI_API_KEY;
+  const selectedModel = (model || AI_VISION_MODEL).trim();
+  try {
+    const modelHeaders = { Accept: 'application/json' };
+    if (effectiveApiKey) modelHeaders.Authorization = `Bearer ${effectiveApiKey}`;
+    const modelRequest = fetchJsonWithTimeout(makeModelsEndpoint(effectiveBaseUrl), { headers: modelHeaders });
+    const samRequest = fetchJsonWithTimeout(`${SAM2_BASE_URL}/health`, { headers: { Accept: 'application/json' } });
+    const [{ response: modelResponse, data: modelData }, { response: samResponse, data: samData }] = await Promise.all([modelRequest, samRequest]);
+
+    const models = modelResponse.ok ? normalizeModelsPayload(modelData) : [];
+    const modelFound = models.some(item => item.id === selectedModel || item.name === selectedModel);
+    const samHealthy = samResponse.ok && samData?.ok !== false;
+    const tokenConfigured = !!SAM2_BEARER;
+    const ok = modelResponse.ok && modelFound && samHealthy && tokenConfigured;
+    res.status(ok ? 200 : 503).json({
+      ok,
+      model: {
+        ok: modelResponse.ok && modelFound,
+        selected: selectedModel,
+        error: modelResponse.ok ? (modelFound ? '' : 'Configured image analysis model was not found') : (modelData.error?.message || modelData.error || `HTTP ${modelResponse.status}`),
+      },
+      segmentation: {
+        ok: samHealthy && tokenConfigured,
+        serviceHealthy: samHealthy,
+        tokenConfigured,
+        model: samData?.model || '',
+        device: samData?.gpu_name || samData?.device || '',
+        error: !samHealthy ? (samData.error?.message || samData.error || `HTTP ${samResponse.status}`) : (!tokenConfigured ? 'SAM 2 bearer token is not configured on the PCB Mapper server' : ''),
+      },
+    });
+  } catch (err) {
+    res.status(503).json({ ok: false, error: err.name === 'AbortError' ? 'Analysis service validation timed out' : err.message });
+  }
+});
+
+// POST /api/sam2/segment - keep the SAM bearer token on the server.
+app.post('/api/sam2/segment', async (req, res) => {
+  const { image, prompts } = req.body || {};
+  if (!SAM2_BEARER) return res.status(503).json({ error: 'SAM 2 bearer token is not configured on the PCB Mapper server' });
+  if (typeof image !== 'string' || !image.startsWith('data:image/')) return res.status(400).json({ error: 'image must be a data image URL' });
+  if (!Array.isArray(prompts) || prompts.length === 0) return res.status(400).json({ error: 'prompts must be a non-empty array' });
+  if (prompts.length > 128) return res.status(400).json({ error: 'A maximum of 128 segmentation prompts is supported' });
+
+  try {
+    const { response, data } = await fetchJsonWithTimeout(`${SAM2_BASE_URL}/v1/sam2/segment`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SAM2_BEARER}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ image, prompts }),
+    }, 120000);
+    if (!response.ok) return res.status(response.status).json(data);
+    res.json(data);
+  } catch (err) {
+    res.status(err.name === 'AbortError' ? 504 : 502).json({
+      error: err.name === 'AbortError' ? 'SAM 2 request timed out after 120 seconds' : err.message,
+    });
+  }
+});
+
 // POST /api/ai/validate — validate an OpenAI-compatible endpoint/model
 app.post('/api/ai/validate', async (req, res) => {
   try {
     const { baseUrl, apiKey, model } = req.body || {};
-    const endpoint = makeModelsEndpoint(baseUrl);
+    const endpoint = makeModelsEndpoint(baseUrl || AI_BASE_URL);
     const headers = { Accept: 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const effectiveApiKey = apiKey || AI_API_KEY;
+    if (effectiveApiKey) headers.Authorization = `Bearer ${effectiveApiKey}`;
 
     const upstream = await fetch(endpoint, { headers });
     const text = await upstream.text();
@@ -220,7 +332,7 @@ app.post('/api/ai/validate', async (req, res) => {
     if (!upstream.ok) return res.status(upstream.status).json({ ok: false, error: data.error?.message || data.error || `HTTP ${upstream.status}` });
 
     const models = normalizeModelsPayload(data);
-    const selected = (model || '').trim();
+    const selected = (model || AI_VISION_MODEL).trim();
     const match = selected ? models.find(m => m.id === selected || m.name === selected) : null;
     const capabilities = match?.capabilities || [];
     const hasVision = capabilities.some(c => /vision|image|multimodal/i.test(String(c)));
@@ -255,17 +367,19 @@ app.post('/api/ai/chat', async (req, res) => {
       max_tokens = 4096,
       response_format = null,
       chat_template_kwargs = null,
+      purpose = 'vision',
     } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'messages must be a non-empty array' });
     }
 
-    const endpoint = makeChatCompletionsEndpoint(baseUrl);
+    const endpoint = makeChatCompletionsEndpoint(baseUrl || AI_BASE_URL);
     const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const effectiveApiKey = apiKey || AI_API_KEY;
+    if (effectiveApiKey) headers.Authorization = `Bearer ${effectiveApiKey}`;
 
     const payload = {
-      model: model || 'local-model',
+      model: model || (purpose === 'repair' || purpose === 'chat' ? AI_CHAT_MODEL : AI_VISION_MODEL),
       messages,
       temperature,
       max_tokens: Math.min(Math.max(Number(max_tokens) || 4096, 256), 8192),

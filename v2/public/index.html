@@ -159,6 +159,33 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a2e; colo
 .analysis-details-grid strong { color: #aaa; font-weight: 600; }
 .analysis-rejections { margin-top: 6px; color: #ff9f7a; line-height: 1.4; }
 .analysis-raw { margin-top: 6px; max-height: 150px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #0d1117; border: 1px solid #0f3460; border-radius: 4px; padding: 6px; color: #777; }
+.rec-summary { position: sticky; top: 0; z-index: 2; padding: 6px 7px; background: #16213e; border-bottom: 1px solid #0f3460; color: #999; font-size: 10px; }
+.rec-group { margin-top: 8px; }
+.rec-group-title { display: flex; justify-content: space-between; padding: 3px 5px; color: #89b4fa; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.rec-row { min-height: 44px; display: grid; grid-template-columns: 16px minmax(0, 1fr) 34px auto; align-items: center; gap: 5px; padding: 5px; border-left: 3px solid #cc44cc; border-bottom: 1px solid #0f3460; background: #141b31; transition: background 0.1s, border-color 0.1s; }
+.rec-row:hover { background: #24325a; border-left-color: #ffff66; }
+.rec-row.accepted { border-left-color: #44cc77; }
+.rec-row.rejected { border-left-color: #777; opacity: 0.55; }
+.rec-state { text-align: center; color: #cc44cc; font-weight: 700; }
+.rec-row.accepted .rec-state { color: #44cc77; }
+.rec-row.rejected .rec-state { color: #999; }
+.rec-copy { min-width: 0; display: flex; flex-direction: column; }
+.rec-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e6e6ef; font-size: 11px; }
+.rec-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #777; font-size: 9px; }
+.rec-confidence { color: #999; font-size: 9px; text-align: right; }
+.rec-actions { display: flex; gap: 3px; }
+.rec-actions button { width: 24px; height: 24px; border: 1px solid #0f3460; border-radius: 4px; background: #1a1a2e; color: #bbb; cursor: pointer; font-size: 12px; }
+.rec-actions button:first-child:hover { color: #44cc77; border-color: #44cc77; }
+.rec-actions button:last-child:hover { color: #ff7777; border-color: #ff7777; }
+.rec-note { padding: 5px; border-bottom: 1px solid #0f3460; color: #aaa; font-size: 10px; line-height: 1.35; }
+#suggest-actions button:disabled { opacity: 0.35; cursor: default; }
+.feature-calibration { margin-top: 7px; border: 1px solid #0f3460; border-radius: 4px; }
+.feature-calibration summary { padding: 6px; color: #89b4fa; cursor: pointer; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.feature-color-row { min-height: 32px; display: grid; grid-template-columns: 62px 30px minmax(0, 1fr) 42px; align-items: center; gap: 5px; padding: 3px 6px; border-top: 1px solid #0f3460; color: #aaa; font-size: 10px; }
+.feature-color-row input[type=color] { width: 28px; height: 24px; padding: 1px; border: 1px solid #0f3460; border-radius: 3px; background: #111827; }
+.feature-color-row button { min-height: 24px; padding: 2px 5px; border: 1px solid #0f3460; border-radius: 3px; background: #1a1a2e; color: #bbb; cursor: pointer; font-size: 9px; }
+.feature-color-row label { display: flex; align-items: center; justify-content: flex-end; gap: 3px; color: #777; }
+.feature-tolerance { padding: 5px 6px; border-top: 1px solid #0f3460; color: #888; font-size: 10px; }
 
 /* Menu Bar */
 #menubar { height: 28px; background: #181825; display: flex; align-items: center; padding: 0 4px; border-bottom: 1px solid #0f3460; z-index: 20; font-size: 12px; flex-shrink: 0; }
@@ -290,7 +317,7 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a2e; colo
     <button onclick="window.doExportMD?.()">📋 MD</button>
     <button onclick="window.doExportGerber?.()" style="background:#1a3a1a;color:#44cc44;font-weight:bold">⚡ Gerber</button>
     <button onclick="window.doOpen3D?.()" style="background:#0f3460;color:#4488ff;font-weight:bold">🧊 3D</button>
-    <button id="btn-detect" onclick="window.doDetectTraces?.()" style="background:#3a1a3a;color:#cc44cc;font-weight:bold" title="Analyze board image for copper traces">🔍 Detect</button>
+    <button id="btn-detect" onclick="window.doDetectTraces?.()" style="background:#3a1a3a;color:#cc44cc;font-weight:bold" title="Analyze board image">Analyze</button>
     <span id="zoom-display">100%</span>
   </div>
 
@@ -340,7 +367,7 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a2e; colo
   </div>
   <div class="pcontent" id="tab-suggest">
     <div style="padding: 8px;">
-      <button id="btn-analyze" style="width:100%;padding:8px;background:#3a1a3a;color:#cc44cc;border:1px solid #0f3460;border-radius:4px;cursor:pointer;font-size:12px;font-weight:bold;">🔍 Analyze Board Image</button>
+      <button id="btn-analyze" style="width:100%;padding:8px;background:#3a1a3a;color:#cc44cc;border:1px solid #0f3460;border-radius:4px;cursor:pointer;font-size:12px;font-weight:bold;">Analyze Board Image</button>
       <div style="margin-top:6px;display:flex;gap:4px;align-items:center">
         <span style="font-size:10px;color:#888">Side</span>
         <select id="ai-side" class="ai-field" style="flex:1">
@@ -353,36 +380,26 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a2e; colo
           <input type="checkbox" id="chk-heatmap"> Show copper heatmap
         </label>
       </div>
+      <details class="feature-calibration">
+        <summary>Feature colors</summary>
+        <div class="feature-color-row"><span>Copper</span><input id="feature-copper-color" type="color" value="#8b075f" aria-label="Copper color"><button data-sample-color="copper" title="Sample copper color from the board image">Sample</button><label><input id="feature-copper-auto" type="checkbox" checked>Auto</label></div>
+        <div class="feature-color-row"><span>Silkscreen</span><input id="feature-silkscreen-color" type="color" value="#ffffff" aria-label="Silkscreen color"><button data-sample-color="silkscreen" title="Sample silkscreen color from the board image">Sample</button><label><input id="feature-silkscreen-auto" type="checkbox" checked>Auto</label></div>
+        <div class="feature-color-row"><span>Board</span><input id="feature-substrate-color" type="color" value="#1a001f" aria-label="Board substrate color"><button data-sample-color="substrate" title="Sample board color from the board image">Sample</button><label><input id="feature-substrate-auto" type="checkbox" checked>Auto</label></div>
+        <div class="feature-tolerance">Color tolerance <input id="feature-color-tolerance" type="range" min="6" max="80" value="30" style="width:100px;vertical-align:middle"> <span id="feature-color-tolerance-value">30</span></div>
+      </details>
       <div style="margin-top:4px;font-size:10px;color:#666">
         Threshold: <input type="range" id="detect-threshold" min="10" max="50" value="25" style="width:80px;vertical-align:middle"> <span id="detect-thresh-val">0.25</span>
       </div>
       <div id="suggest-results" style="margin-top:8px;font-size:11px;max-height:400px;overflow-y:auto"></div>
       <div id="suggest-actions" style="display:none;margin-top:8px;display:flex;gap:4px">
         <button id="btn-accept-all" style="flex:1;padding:6px;background:#1a3a1a;color:#44cc44;border:1px solid #0f3460;border-radius:4px;cursor:pointer;font-size:11px">✓ Accept All</button>
-        <button id="btn-reject-all" style="flex:1;padding:6px;background:#3a1a1a;color:#cc4444;border:1px solid #0f3460;border-radius:4px;cursor:pointer;font-size:11px">✕ Clear All</button>
+        <button id="btn-reject-all" style="flex:1;padding:6px;background:#3a1a1a;color:#cc4444;border:1px solid #0f3460;border-radius:4px;cursor:pointer;font-size:11px">✕ Reject Remaining</button>
       </div>
       <details id="analysis-details" class="analysis-details" style="display:none">
         <summary>Analysis details</summary>
         <div id="analysis-details-content"></div>
       </details>
-      <div class="ai-card">
-        <h3>Analysis Settings</h3>
-        <input id="ai-base-url" class="ai-field" value="http://localhost:1234/v1" placeholder="OpenAI-compatible base URL">
-        <div class="ai-row">
-          <input id="ai-model" class="ai-field" value="local-model" placeholder="Image analysis model">
-          <input id="ai-chat-model" class="ai-field" placeholder="Summary model optional">
-        </div>
-        <div class="ai-row">
-          <input id="ai-key" class="ai-field" type="password" placeholder="API key optional">
-        </div>
-        <button id="btn-ai-validate" class="ai-validate">Validate Connection</button>
-        <div id="ai-status" class="ai-status">Validate the endpoint before sending an image.</div>
-        <div id="ai-chat" class="ai-chat">
-          <div class="ai-msg assistant">Hi, I can inspect the selected board image and help spot copper, vias, silkscreen confusion, orientation issues, and next repair steps.</div>
-        </div>
-        <textarea id="ai-prompt" class="ai-field" rows="3" style="display:none">Return JSON recommendations for holes, vias, pads, traces, silkscreen labels, board outline, and notes.</textarea>
-        <button id="btn-ai-send" class="ai-send" style="display:none" disabled>Ask Local Model</button>
-      </div>
+      <div id="ai-status" class="ai-status" style="margin-top:8px">Checking analysis engine...</div>
     </div>
   </div>
   <div class="pcontent" id="tab-drc">

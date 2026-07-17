@@ -56,10 +56,13 @@ export function canonicalizeAnalysisGeometry(payload, imageMeta = {}) {
     }).filter(Boolean),
     silkscreen: collect(raw, COLLECTION_ALIASES.silkscreen).map((item, index) => {
       const point = normalizePoint(item, width, height);
+      const size = normalizeSize(item, width, height);
       const text = stringValue(item?.text || item?.label || item?.value).slice(0, 64);
       if (!point || !text) return reject(rejected, 'silkscreen', index, 'text and valid coordinates are required');
       return {
         ...point,
+        w: size.w,
+        h: size.h,
         text,
         angle: finiteNumber(item?.angle) || 0,
         confidence: confidenceValue(item?.confidence),

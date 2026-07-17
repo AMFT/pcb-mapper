@@ -1,4 +1,5 @@
 node_modules/
 v2/projects/
+v2/.env.local
 *.log
 .DS_Store
