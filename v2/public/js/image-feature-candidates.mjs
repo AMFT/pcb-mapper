@@ -4,7 +4,8 @@ export function detectImageFeatureCandidates(imageData, width, height, options =
   const pixels = imageData?.data || imageData;
   if (!pixels || pixels.length < width * height * 4) throw new Error('Image pixel data was missing or incomplete');
   const background = cornerColor(pixels, width, height);
-  const bounds = contentBounds(pixels, width, height, background, options.backgroundDistance || 28);
+  const bounds = normalizeBounds(options.bounds, width, height)
+    || (options.fullFrame ? { minX: 0, minY: 0, maxX: width - 1, maxY: height - 1 } : contentBounds(pixels, width, height, background, options.backgroundDistance || 28));
   if (!bounds) return emptyResult('No board-sized foreground region was found');
 
   const palette = dominantPalette(pixels, width, bounds);
@@ -19,20 +20,24 @@ export function detectImageFeatureCandidates(imageData, width, height, options =
   const boardArea = boardWidth * boardHeight;
   const neutralThreshold = Math.max(100, luminance(substrate) + 55);
 
-  const brightMask = new Uint8Array(width * height);
-  const darkMask = new Uint8Array(width * height);
-  const copperMask = new Uint8Array(width * height);
+  const suppliedMasks = options.featureMasks || {};
+  const brightMask = validMask(suppliedMasks.silkscreen, width, height) || new Uint8Array(width * height);
+  const darkMask = validMask(suppliedMasks.substrate, width, height) || new Uint8Array(width * height);
+  const copperMask = validMask(suppliedMasks.copper, width, height) || new Uint8Array(width * height);
+  const buildBright = !validMask(suppliedMasks.silkscreen, width, height);
+  const buildDark = !validMask(suppliedMasks.substrate, width, height);
+  const buildCopper = !validMask(suppliedMasks.copper, width, height);
   const copperTolerance = configuredCopper ? colorTolerance : (copper ? Math.max(22, colorDistance(copper, substrate) * 0.36) : 0);
   for (let y = bounds.minY; y <= bounds.maxY; y++) {
     for (let x = bounds.minX; x <= bounds.maxX; x++) {
       const index = y * width + x;
       const color = pixelColor(pixels, index);
       const sat = saturation(color);
-      if (configuredSilk
+      if (buildBright && (configuredSilk
         ? colorDistance(color, configuredSilk) <= colorTolerance
-        : luminance(color) >= neutralThreshold && sat <= 0.32) brightMask[index] = 1;
-      if (colorDistance(color, substrate) <= 14) darkMask[index] = 1;
-      if (copper && colorDistance(color, copper) <= copperTolerance
+        : luminance(color) >= neutralThreshold && sat <= 0.32)) brightMask[index] = 1;
+      if (buildDark && colorDistance(color, substrate) <= 14) darkMask[index] = 1;
+      if (buildCopper && copper && colorDistance(color, copper) <= copperTolerance
         && (configuredCopper || colorDistance(color, copper) < colorDistance(color, substrate) * 0.82)) copperMask[index] = 1;
     }
   }
@@ -144,6 +149,7 @@ export function detectImageFeatureCandidates(imageData, width, height, options =
       darkComponents: darkComponents.length,
       copperComponents: copperComponents.length,
       directCopperTraces: configuredCopper ? traces.length : 0,
+      fusedFeatureMasks: !buildBright || !buildDark || !buildCopper,
     },
   };
 }
@@ -325,4 +331,17 @@ function parseColor(value) {
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function validMask(mask, width, height) {
+  return mask && typeof mask.length === 'number' && mask.length === width * height ? mask : null;
+}
+
+function normalizeBounds(value, width, height) {
+  if (!value) return null;
+  const minX = clamp(Math.floor(Number(value.minX)), 0, width - 1);
+  const minY = clamp(Math.floor(Number(value.minY)), 0, height - 1);
+  const maxX = clamp(Math.ceil(Number(value.maxX)), minX, width - 1);
+  const maxY = clamp(Math.ceil(Number(value.maxY)), minY, height - 1);
+  return [minX, minY, maxX, maxY].every(Number.isFinite) ? { minX, minY, maxX, maxY } : null;
 }

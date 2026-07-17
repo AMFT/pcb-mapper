@@ -24,12 +24,12 @@ import {
 
 import { exportGerber } from './gerber.js';
 import { openGerberPreview, closeGerberPreview } from './gerber-preview.js';
-import { analyzeBoard, generateHeatmap, getSuggestions, acceptSuggestion, rejectSuggestion, clearSuggestions } from './trace-suggest.js';
+import { analyzeBoard, getSuggestions, acceptSuggestion, rejectSuggestion, clearSuggestions } from './trace-suggest.js';
 import { open3DViewer, close3DViewer } from './viewer3d.js';
 import { canonicalizeAnalysisGeometry } from './analysis-geometry.mjs';
 import { buildSam2Prompts, sam2MasksToGeometry } from './sam2-geometry.mjs';
 import { createAnalysisTiles, mapTileGeometryToImage, mergeAnalysisGeometry } from './analysis-tiles.mjs';
-import { detectImageFeatureCandidates } from './image-feature-candidates.mjs';
+import { analyzeHierarchicalImage } from './hierarchical-analysis.mjs';
 import { initDecoders } from './decoders.js';
 
 // ─── State ─────────────────────────────────────────────────────────────────────
@@ -498,6 +498,7 @@ function _wireEvents() {
   let aiRecommendationOverlays = [];
   let aiRecommendationOverlayById = new Map();
   let lastAnalysisReport = null;
+  let lastFeatureMap = null;
 
   window.doDetectTraces = () => {
     if (!board || !canvasReady) { showToast('Load a board first', 'warning'); return; }
@@ -530,8 +531,8 @@ function _wireEvents() {
     document.getElementById('detect-thresh-val').textContent = val;
   });
 
-  document.getElementById('chk-heatmap')?.addEventListener('change', (e) => {
-    _toggleHeatmap(e.target.checked);
+  document.getElementById('analysis-map-mode')?.addEventListener('change', (e) => {
+    _toggleAnalysisMap(e.target.value);
   });
 
   document.getElementById('btn-accept-all')?.addEventListener('click', () => {
@@ -581,6 +582,8 @@ function _wireEvents() {
     if (analyzeBtn) { analyzeBtn.disabled = true; analyzeBtn.textContent = 'Analyzing...'; }
     _clearSuggestionOverlays();
     _clearAiRecommendationOverlays();
+    lastFeatureMap = null;
+    _toggleAnalysisMap('none');
     aiRecommendations = null;
     lastAnalysisImageObj = imgObj;
     lastAnalysisReport = {
@@ -608,18 +611,26 @@ function _wireEvents() {
       };
       _renderAnalysisDetails();
       if (analyzeBtn) analyzeBtn.textContent = 'Finding candidates';
-      const candidateResult = detectImageFeatureCandidates(
+      const candidateResult = analyzeHierarchicalImage(
         analysisImage.canvas.getContext('2d').getImageData(0, 0, analysisImage.width, analysisImage.height),
         analysisImage.width,
         analysisImage.height,
         _featureCandidateOptions(),
       );
+      lastFeatureMap = candidateResult.featureMap;
+      _toggleAnalysisMap(document.getElementById('analysis-map-mode')?.value || 'none');
+      const hierarchy = candidateResult.diagnostics.hierarchy || {};
       const planned = {
         geometry: candidateResult.geometry,
         rejected: [],
-        sourceKeys: ['pixel-candidates'],
+        sourceKeys: ['hierarchical-feature-maps'],
         usedRepair: false,
-        tiles: { completed: 1, total: 1, failed: 0 },
+        tiles: {
+          completed: hierarchy.tiles || 1,
+          total: hierarchy.tiles || 1,
+          failed: 0,
+          depthCounts: hierarchy.depthCounts || {},
+        },
         rawPreview: JSON.stringify(candidateResult.diagnostics, null, 2),
       };
       rawResponse = planned.rawPreview;
@@ -637,7 +648,7 @@ function _wireEvents() {
       lastAnalysisReport = {
         ...lastAnalysisReport,
         status: samPlan.prompts.length ? 'segmenting' : 'processing',
-        modelPath: calibration.copper || calibration.silkscreen ? 'Calibrated pixel masks + SAM 2 refinement' : 'Full-image candidates + SAM 2 masks',
+        modelPath: calibration.copper || calibration.silkscreen ? 'Hierarchical calibrated maps + SAM 2 refinement' : 'Hierarchical feature maps + SAM 2 masks',
         segmentation: { prompts: samPlan.prompts.length, masks: 0, batches: Math.ceil(samPlan.prompts.length / 96) },
       };
       _renderAnalysisDetails();
@@ -1387,41 +1398,87 @@ Return only this JSON shape: ${schema}`;
     _renderAnalysisDetails();
   }
 
-  function _toggleHeatmap(show) {
+  function _toggleAnalysisMap(mode) {
     const canvasInst = getCanvasInstance();
     if (!canvasInst) return;
 
-    // Remove existing heatmap
-    canvasInst.getObjects().filter(o => o._isHeatmap).forEach(o => canvasInst.remove(o));
-
-    if (show) {
-      const target = lastAnalysisImageObj || _getBoardImageObject();
-      const targetEl = target?.getElement?.();
-      const heatmap = targetEl
-        ? generateHeatmap(targetEl.naturalWidth || targetEl.width, targetEl.naturalHeight || targetEl.height)
-        : null;
-      if (heatmap) {
-        const imgObj = new fabric.Image(heatmap, {
-          left: target?.left || 0,
-          top: target?.top || 0,
-          scaleX: target?.scaleX || 1,
-          scaleY: target?.scaleY || 1,
-          angle: target?.angle || 0,
-          flipX: !!target?.flipX,
-          flipY: !!target?.flipY,
-          originX: target?.originX || 'left',
-          originY: target?.originY || 'top',
-          selectable: false, evented: false,
-          opacity: 0.5,
-        });
-        imgObj._isHeatmap = true;
-        canvasInst.add(imgObj);
-        canvasInst.sendBackwards(imgObj);
-        canvasInst.requestRenderAll();
-      }
-    } else {
+    canvasInst.getObjects().filter(o => o._isAnalysisMap).forEach(o => canvasInst.remove(o));
+    if (!lastFeatureMap || mode === 'none') {
       canvasInst.requestRenderAll();
+      return;
     }
+
+    const values = mode === 'uncertainty'
+      ? lastFeatureMap.uncertainty
+      : lastFeatureMap.probabilities?.[mode];
+    const target = lastAnalysisImageObj || _getBoardImageObject();
+    if (!values || !target) return;
+
+    const palette = {
+      copper: [255, 45, 170],
+      silkscreen: [45, 220, 255],
+      uncertainty: [255, 196, 45],
+    }[mode] || [255, 255, 255];
+    const mapCanvas = document.createElement('canvas');
+    mapCanvas.width = lastFeatureMap.width;
+    mapCanvas.height = lastFeatureMap.height;
+    const context = mapCanvas.getContext('2d');
+    const pixels = context.createImageData(mapCanvas.width, mapCanvas.height);
+    const displayFloor = mode === 'uncertainty'
+      ? Math.min(0.98, _mapPercentile(values, 0.99, 0.9))
+      : 0.12;
+    for (let i = 0; i < values.length; i++) {
+      const rawStrength = Number(values[i]) || 0;
+      const strength = Math.max(0, Math.min(1, rawStrength > 1 ? rawStrength / 255 : rawStrength));
+      const offset = i * 4;
+      pixels.data[offset] = palette[0];
+      pixels.data[offset + 1] = palette[1];
+      pixels.data[offset + 2] = palette[2];
+      pixels.data[offset + 3] = strength <= displayFloor
+        ? 0
+        : Math.round((strength - displayFloor) / (1 - displayFloor) * 205);
+    }
+    context.putImageData(pixels, 0, 0);
+
+    const overlay = new fabric.Image(mapCanvas, {
+      left: target.left || 0,
+      top: target.top || 0,
+      scaleX: (target.scaleX || 1) * ((target.width || mapCanvas.width) / mapCanvas.width),
+      scaleY: (target.scaleY || 1) * ((target.height || mapCanvas.height) / mapCanvas.height),
+      angle: target.angle || 0,
+      flipX: !!target.flipX,
+      flipY: !!target.flipY,
+      originX: target.originX || 'left',
+      originY: target.originY || 'top',
+      selectable: false,
+      evented: false,
+      opacity: 0.72,
+    });
+    overlay._isAnalysisMap = true;
+    canvasInst.add(overlay);
+    const targetIndex = canvasInst.getObjects().indexOf(target);
+    if (targetIndex >= 0) canvasInst.moveTo(overlay, targetIndex + 1);
+    canvasInst.requestRenderAll();
+  }
+
+  function _mapPercentile(values, percentile, minimum) {
+    const histogram = new Uint32Array(256);
+    const stride = Math.max(1, Math.floor(values.length / 250000));
+    let samples = 0;
+    for (let i = 0; i < values.length; i += stride) {
+      const value = Math.max(0, Math.min(255, Math.round(Number(values[i]) || 0)));
+      if (!value) continue;
+      histogram[value]++;
+      samples++;
+    }
+    if (!samples) return minimum;
+    const target = Math.ceil(samples * percentile);
+    let seen = 0;
+    for (let value = 0; value < histogram.length; value++) {
+      seen += histogram[value];
+      if (seen >= target) return Math.max(minimum, value / 255);
+    }
+    return minimum;
   }
 
   async function _sendAiChat() {

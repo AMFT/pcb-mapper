@@ -375,10 +375,14 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a2e; colo
           <option value="bottom">Bottom image</option>
         </select>
       </div>
-      <div style="margin-top:6px;display:flex;gap:4px">
-        <label style="font-size:10px;color:#888;display:flex;align-items:center;gap:4px">
-          <input type="checkbox" id="chk-heatmap"> Show copper heatmap
-        </label>
+      <div style="margin-top:6px;display:flex;gap:4px;align-items:center">
+        <span style="font-size:10px;color:#888">Analysis map</span>
+        <select id="analysis-map-mode" class="ai-field" style="flex:1">
+          <option value="none">None</option>
+          <option value="copper">Copper confidence</option>
+          <option value="silkscreen">Silkscreen confidence</option>
+          <option value="uncertainty">Ambiguity hotspots</option>
+        </select>
       </div>
       <details class="feature-calibration">
         <summary>Feature colors</summary>

@@ -16,6 +16,7 @@ const AI_VISION_MODEL = process.env.PCB_AI_VISION_MODEL || 'qwen3-vl:8b';
 const AI_CHAT_MODEL = process.env.PCB_AI_CHAT_MODEL || 'qwen3.6-35b-a3b-q4km.gguf';
 const SAM2_BASE_URL = normalizeServiceBaseUrl(process.env.PCB_SAM2_BASE_URL || 'http://192.168.3.99:8091');
 const SAM2_BEARER = process.env.PCB_SAM2_BEARER || '';
+const SAM2_AUTOMASK_PATH = normalizeApiPath(process.env.PCB_SAM2_AUTOMASK_PATH || '/v1/sam2/automask');
 
 // Ensure projects directory exists
 if (!fs.existsSync(PROJECTS_DIR)) fs.mkdirSync(PROJECTS_DIR, { recursive: true });
@@ -42,6 +43,15 @@ function normalizeServiceBaseUrl(baseUrl) {
   const url = new URL(baseUrl);
   url.pathname = url.pathname.replace(/\/+$/, '');
   return url.toString().replace(/\/+$/, '');
+}
+
+function normalizeApiPath(value) {
+  return `/${String(value || '').trim().replace(/^\/+|\/+$/g, '')}`;
+}
+
+function boundedNumber(value, min, max, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
 }
 
 function normalizeOpenAIBaseUrl(baseUrl) {
@@ -305,6 +315,45 @@ app.post('/api/sam2/segment', async (req, res) => {
   } catch (err) {
     res.status(err.name === 'AbortError' ? 504 : 502).json({
       error: err.name === 'AbortError' ? 'SAM 2 request timed out after 120 seconds' : err.message,
+    });
+  }
+});
+
+// Optional unprompted masks for regions the color hierarchy cannot classify.
+app.post('/api/sam2/automask', async (req, res) => {
+  const { image, options = {} } = req.body || {};
+  if (!SAM2_BEARER) return res.status(503).json({ error: 'SAM 2 bearer token is not configured on the PCB Mapper server' });
+  if (typeof image !== 'string' || !image.startsWith('data:image/')) return res.status(400).json({ error: 'image must be a data image URL' });
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return res.status(400).json({ error: 'options must be an object' });
+
+  const automaskOptions = {
+    points_per_side: boundedNumber(options.points_per_side, 8, 64, 24),
+    pred_iou_thresh: boundedNumber(options.pred_iou_thresh, 0.5, 0.99, 0.86),
+    stability_score_thresh: boundedNumber(options.stability_score_thresh, 0.5, 0.99, 0.92),
+    min_mask_region_area: boundedNumber(options.min_mask_region_area, 0, 100000, 64),
+    max_masks: boundedNumber(options.max_masks, 1, 1024, 384),
+  };
+  try {
+    const { response, data } = await fetchJsonWithTimeout(`${SAM2_BASE_URL}${SAM2_AUTOMASK_PATH}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SAM2_BEARER}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ image, options: automaskOptions }),
+    }, 240000);
+    if (response.status === 404 || response.status === 405) {
+      return res.status(501).json({
+        error: 'The SAM 2 service does not expose automatic mask generation yet',
+        fallback: 'hierarchical-feature-maps',
+      });
+    }
+    if (!response.ok) return res.status(response.status).json(data);
+    res.json(data);
+  } catch (err) {
+    res.status(err.name === 'AbortError' ? 504 : 502).json({
+      error: err.name === 'AbortError' ? 'SAM 2 automatic-mask request timed out after 240 seconds' : err.message,
+      fallback: 'hierarchical-feature-maps',
     });
   }
 });
