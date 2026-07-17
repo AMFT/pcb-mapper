@@ -52,6 +52,8 @@ let gridSize = 10;
 export function initCanvas(canvasElementId, boardData, callbacks = {}) {
   board = boardData;
   cb = callbacks;
+  topImg = null;
+  botImg = null;
   gridSize = board.gridSize || 10;
   snapToGrid = board.snapToGrid || false;
 
@@ -145,11 +147,30 @@ export function setLayer(layer) {
 }
 
 // ─── Board images ─────────────────────────────────────────────────────────────
-export function loadBoardImage(side, imageUrl) {
-  return new Promise(resolve => {
-    fabric.Image.fromURL(imageUrl, img => {
+export async function loadBoardImage(side, imageUrl) {
+  let resolvedUrl = imageUrl;
+  let objectUrl = '';
+  if (!String(imageUrl).startsWith('data:')) {
+    const response = await fetch(imageUrl, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Could not load ${side} image (HTTP ${response.status})`);
+    objectUrl = URL.createObjectURL(await response.blob());
+    resolvedUrl = objectUrl;
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      reject(new Error(`Timed out loading ${side} image`));
+    }, 15000);
+    fabric.Image.fromURL(resolvedUrl, (img, isError) => {
+      clearTimeout(timer);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (isError || !img) {
+        reject(new Error(`Could not decode ${side} image`));
+        return;
+      }
       img.set({ left: 0, top: 0, selectable: false, evented: false, opacity: 0.85 });
       img.pcb = { t: 'img', side };
+      applyStoredImageTransform(img, side);
       canvas.getObjects().filter(o => o.pcb?.t === 'img' && o.pcb.side === side).forEach(o => canvas.remove(o));
       if (side === 'top') topImg = img; else botImg = img;
       canvas.add(img);
@@ -237,6 +258,8 @@ export function applyAlignment() {
   }
   botImg.setCoords();
   canvas.requestRenderAll();
+  board.imageTransforms = board.imageTransforms || { top: null, bottom: null };
+  board.imageTransforms.bottom = captureImageTransform(botImg);
 
   let totalErr = 0;
   for (let i = 0; i < n; i++) {
@@ -1191,6 +1214,44 @@ export function rebuildCanvas(boardData) {
     canvas.add(pl);
   });
 
+  // Silkscreen text
+  (board.silkscreen || []).forEach(s => {
+    if (s.shape === 'region' && s.w > 0 && s.h > 0) {
+      const region = new fabric.Rect({
+        left: s.x || 0,
+        top: s.y || 0,
+        width: s.w,
+        height: s.h,
+        angle: s.angle || 0,
+        fill: 'rgba(255,255,255,0.08)',
+        stroke: s.layer === 'bottom' ? '#ffdddd' : '#ffffff',
+        strokeWidth: 1,
+        selectable: currentTool === 'select',
+        hasControls: false,
+        originX: 'center',
+        originY: 'center',
+      });
+      region.pcb = { ...s, t: 'silkscreen' };
+      canvas.add(region);
+      return;
+    }
+    if (!s.text) return;
+    const txt = new fabric.Text(s.text, {
+      left: s.x || 0,
+      top: s.y || 0,
+      angle: s.angle || 0,
+      fontSize: s.size || 14,
+      fill: s.layer === 'bottom' ? '#ffdddd' : '#ffffff',
+      selectable: currentTool === 'select',
+      hasControls: false,
+      originX: 'center',
+      originY: 'center',
+      backgroundColor: 'rgba(0,0,0,0.18)',
+    });
+    txt.pcb = { ...s, t: 'silkscreen' };
+    canvas.add(txt);
+  });
+
   // Pours
   (board.pours || []).forEach(p => { if (p.points?.length >= 3) renderPour(p); });
 
@@ -1245,6 +1306,42 @@ export function syncPositions() {
       if (obj) { a.x = obj.left; a.y = obj.top; }
     });
   });
+  board.imageTransforms = board.imageTransforms || { top: null, bottom: null };
+  if (topImg) board.imageTransforms.top = captureImageTransform(topImg);
+  if (botImg) board.imageTransforms.bottom = captureImageTransform(botImg);
+  (board.silkscreen || []).forEach(s => {
+    const obj = findObj(s.id);
+    if (obj) { s.x = obj.left; s.y = obj.top; s.angle = obj.angle || 0; }
+  });
+}
+
+function captureImageTransform(img) {
+  return {
+    left: img.left || 0,
+    top: img.top || 0,
+    scaleX: img.scaleX || 1,
+    scaleY: img.scaleY || 1,
+    angle: img.angle || 0,
+    flipX: !!img.flipX,
+    flipY: !!img.flipY,
+    opacity: img.opacity ?? 0.85,
+  };
+}
+
+function applyStoredImageTransform(img, side) {
+  const t = board?.imageTransforms?.[side];
+  if (!t) return;
+  img.set({
+    left: t.left || 0,
+    top: t.top || 0,
+    scaleX: t.scaleX || 1,
+    scaleY: t.scaleY || 1,
+    angle: t.angle || 0,
+    flipX: !!t.flipX,
+    flipY: !!t.flipY,
+    opacity: t.opacity ?? 0.85,
+  });
+  img.setCoords();
 }
 
 // ─── Export markdown ──────────────────────────────────────────────────────────

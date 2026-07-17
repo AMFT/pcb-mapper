@@ -47,11 +47,13 @@ Just a camera and some patience.
 ```bash
 cd v2
 npm install
+cp .env.local.example .env.local
 npm start
 # → http://localhost:8092
 ```
 
-Requires Node.js 18+. That's the only dependency.
+Requires Node.js 18+. Configure the local OpenAI-compatible and SAM 2 services
+in `v2/.env.local`; secrets remain outside project files and Git.
 
 ### v1 (Zero-Dependency Single File)
 
@@ -68,7 +70,11 @@ Or just double-click `v1/index.html`. It's one file. It works offline. Your IT d
 ## ✨ Features
 
 ### 🔍 AI-Powered Trace Detection
-Load a board photo, place your markers, and let the copper detection engine find the traces for you. It analyzes pixel color data to build a probability map of conductive regions and suggests connections between your markers — each with a confidence score you can accept or reject.
+Load a board photo and run **Analyze Board Image**. The analyzer fuses a
+whole-board prior, four overlapping quadrants, and sixteen fine sections into
+copper, silkscreen, substrate, and uncertainty maps. SAM 2 refines ambiguous
+regions, while every proposed hole, trace, silkscreen region, and outline can be
+hovered, accepted, or rejected individually.
 
 ### ⚡ JLCPCB-Ready Gerber Export
 12-file Gerber X2 package with proper aperture definitions, thermal relief, and all the layers:
@@ -91,7 +97,7 @@ DRC panel with JLCPCB manufacturing rules: minimum drill size, trace width, unco
 - **Marker types**: Via, Through-Hole, Test Point — each with distinct sizes, colors, and label prefixes
 - **Net highlighting**: Click a net → all connected pins and traces glow
 - **Gerber preview**: Toggle individual layers before exporting
-- **Copper heatmap overlay**: Visualize detected conductive regions
+- **Analysis map overlays**: Inspect copper, silkscreen, and uncertainty confidence
 - **Right-click context menu**: Properties, delete, bring to front/back, start net
 - **Full keyboard shortcuts**: Every tool, every action
 - **Properties panel**: Edit labels, values, pad dimensions, trace widths, layers in real-time
@@ -132,7 +138,10 @@ Marker tool (`M`) → select type (Via / Through-Hole / Test Point) from the typ
 
 **7. Let the AI find the traces**
 
-Click 🔍 **Detect** or open the AI tab → **Analyze Board Image**. The engine samples the photo, scores each pixel for copper likelihood, flood-fills from each marker, and identifies which pads are connected by copper traces. Review the suggestions (each with confidence %) and accept the good ones.
+Open the AI tab → **Analyze Board Image**. For difficult lighting, expand
+**Feature colors** and sample copper, silkscreen, and board substrate from the
+image. Use **Analysis map** to inspect what the analyzer sees, then hover and
+review each confidence-scored recommendation before accepting it.
 
 **8. Manual trace cleanup**
 
@@ -247,7 +256,7 @@ No build step. No webpack. No Vite. No "please run `npx turbo dev --filter=@pcb-
 | 3D | [Three.js r128](https://threejs.org/) | PBR materials, orbit controls, and enough WebGL to make your GPU nervous |
 | Gerber | Custom RS-274X + Excellon | 958 lines of format-spec-compliant export. No dependencies. |
 | Server | [Express 4](https://expressjs.com/) | 145 lines. Serves files. Saves projects. Doesn't crash. |
-| AI Detection | Canvas pixel analysis | HSV color scoring + flood fill + A* pathfinding. No ML models, no cloud APIs, no Python. |
+| Image Analysis | Hierarchical color maps + SAM 2 | Coarse-to-fine local illumination correction, confidence fusion, and prompted segmentation. |
 | Build System | None | `node server.js` and go home |
 
 ---
